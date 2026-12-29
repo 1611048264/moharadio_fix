@@ -891,7 +891,9 @@ def track_slanted_f1_and_denoise_stft(
         gain_stat = np.maximum(0.05, 1.0 - (stat_prof[None, :] / (mag + 1e-11)) ** 2)
         e_after_stat = float(np.sum((mag[:, mid_m] * gain_stat[:, mid_m]) ** 2))
         comb_pct = max(0.0, (1.0 - e_after_stat / e_mid_init) * 100.0)
-        if comb_pct < 0.15:
+        # Guard: if there are NO idle reference frames and "stationary" lines exceed 9% of total mid-band power,
+        # the clip is a constant-speed VVVF cruise window (df/dt == 0) — never gouge constant-speed VVVF harmonics!
+        if comb_pct < 0.15 or (not has_idle and comb_pct > 9.0):
             gain_stat[:] = 1.0
             comb_pct = 0.0
 

@@ -134,6 +134,49 @@ def posterior_viterbi_3level(
     return q_out
 
 
+def _bridge_xtalk_spans(
+    v_arr: np.ndarray,
+    q_clean: np.ndarray,
+    xtalk_mask: np.ndarray | None,
+    sr: int,
+    max_dur_s: float = 0.0035,
+) -> tuple[np.ndarray, int]:
+    """Linearly bridge proven Phase-C (+-120 deg) crosstalk glitches strictly inside flat digital plateaus."""
+    if xtalk_mask is None or not np.any(xtalk_mask):
+        return v_arr, 0
+    N = len(v_arr)
+    v_clean = v_arr.copy()
+    q_edges = np.abs(np.diff(q_clean, prepend=q_clean[0])) > 0
+    guard = max(5, int(round(0.00012 * sr)))
+    safe_plat = (ndimage.maximum_filter1d(q_edges.astype(np.uint8), size=2 * guard + 1) == 0) & (np.abs(q_clean) == 1)
+    b_idx = np.flatnonzero(xtalk_mask & safe_plat)
+    n_bridged = 0
+    if len(b_idx) > 0:
+        splits = np.where(np.diff(b_idx) > 1)[0] + 1
+        max_span = max(16, int(round(max_dur_s * sr)))
+        look = max(10, int(round(0.00038 * sr)))
+        for run in np.split(b_idx, splits):
+            i0, i1 = int(run[0]), int(run[-1]) + 1
+            if (i1 - i0) > max_span:
+                continue
+            m_lo, m_hi = max(0, i0 - 4), min(N, i1 + 4)
+            sgn = int(q_clean[i0])
+            if sgn == 0 or np.min(q_clean[m_lo:m_hi]) != sgn or np.max(q_clean[m_lo:m_hi]) != sgn:
+                continue
+            # Anchor strictly to uncontaminated plateau-top samples (never trough bottoms!)
+            sl_l = slice(max(0, i0 - look), i0)
+            cand_l = v_clean[sl_l][(q_clean[sl_l] == sgn) & (np.abs(v_clean[sl_l] - sgn) < 0.30)]
+            v_l = float(np.median(cand_l)) if len(cand_l) >= 2 else (0.96 * sgn)
+
+            sl_r = slice(i1, min(N, i1 + look))
+            cand_r = v_clean[sl_r][(q_clean[sl_r] == sgn) & (np.abs(v_clean[sl_r] - sgn) < 0.30)]
+            v_r = float(np.median(cand_r)) if len(cand_r) >= 2 else v_l
+
+            v_clean[i0:i1] = np.linspace(v_l, v_r, i1 - i0)
+            n_bridged += 1
+    return v_clean, n_bridged
+
+
 def suppress_phase_c_echo_crosstalk(
     mono_orig: np.ndarray,
     v_rest: np.ndarray,
@@ -142,13 +185,14 @@ def suppress_phase_c_echo_crosstalk(
     T1_orig: np.ndarray | None,
     sr: int,
     switch_penalty: float,
-) -> tuple[np.ndarray, np.ndarray, int]:
+    return_mask: bool = False,
+) -> tuple:
     """Eliminate 3rd-phase (Phase-C, +-120 deg) crosstalk spikes on wide clamped plateaus."""
     N = len(v_rest)
     log_p0 = np.log(np.maximum(p_rest, 1e-7))
     q_init = posterior_viterbi_3level(log_p0, v_f1_hat=f1_rest, switch_penalty=switch_penalty, sr=sr)
     if T1_orig is None or len(T1_orig) != N or N < int(0.4 * sr):
-        return v_rest, q_init, 0
+        return (v_rest, q_init, 0, None) if return_mask else (v_rest, q_init, 0)
 
     edges = np.abs(np.diff(q_init, prepend=q_init[0])) > 0
     rad_e = max(4, int(round(0.00014 * sr)))
@@ -161,26 +205,28 @@ def suppress_phase_c_echo_crosstalk(
     tau = np.round(T1_orig / 3.0).astype(np.int64)
     valid = (T1_orig >= 24.0) & (idx - tau >= 0) & (idx + tau < N)
     if not np.any(valid):
-        return v_rest, q_init, 0
+        return (v_rest, q_init, 0, None) if return_mask else (v_rest, q_init, 0)
 
     im = np.clip(idx - tau, 0, N - 1)
     ip = np.clip(idx + tau, 0, N - 1)
 
     echo_120 = valid & edge_zone[im] & edge_zone[ip]
     prim_amp = 0.5 * (d_env[im] + d_env[ip])
-    attenuated = d_env < (0.64 * prim_amp)
+    # Must be an ACTUAL transient spike (d_env > 0.08 * prim_amp, never flat plateau interior!)
+    # yet weaker than a full primary switching edge (< 0.82 * prim_amp)
+    is_xtalk_spike = (d_env > (0.08 * prim_amp)) & (d_env < (0.82 * prim_amp))
     # Guard: Phase-C mid-plateau crosstalk bridging ONLY applies inside wide clamped plateaus
-    # (local +-2.0 ms active duty >= 72%, e.g. Siemens W3/W5/W7 or 1P), NEVER across legitimate 0V gaps
-    # between narrow asynchronous carrier pulses!
+    # (local +-2.0 ms active duty >= 64%, e.g. CHM7 center plateau, Siemens W3/W5/W7, or 3P/1P),
+    # NEVER across legitimate 0V gaps between narrow asynchronous carrier pulses!
     plat_win = max(15, int(round(0.0040 * sr))) | 1
     local_duty = ndimage.uniform_filter1d((np.abs(q_init) == 1).astype(np.float64), size=plat_win)
-    in_wide_plateau = (np.abs(f1_rest) > 0.52) & (local_duty >= 0.72)
+    in_wide_plateau = (np.abs(f1_rest) > 0.48) & (local_duty >= 0.64)
 
-    xtalk_core = echo_120 & attenuated & in_wide_plateau
+    xtalk_core = echo_120 & is_xtalk_spike & in_wide_plateau
     if not np.any(xtalk_core):
-        return v_rest, q_init, 0
+        return (v_rest, q_init, 0, echo_120 & in_wide_plateau) if return_mask else (v_rest, q_init, 0)
 
-    dil_w = max(5, int(round(0.00030 * sr)))
+    dil_w = max(5, int(round(0.00026 * sr)))
     xtalk_mask = ndimage.maximum_filter1d(xtalk_core.astype(np.uint8), size=2 * dil_w + 1) > 0
     xtalk_mask &= in_wide_plateau
 
@@ -198,27 +244,8 @@ def suppress_phase_c_echo_crosstalk(
         np.log(np.maximum(p_clean, 1e-7)), v_f1_hat=f1_rest, switch_penalty=switch_penalty, sr=sr
     )
 
-    v_clean = v_rest.copy()
-    q_edges = np.abs(np.diff(q_clean, prepend=q_clean[0])) > 0
-    safe_plat = (ndimage.maximum_filter1d(q_edges.astype(np.uint8), size=9) == 0) & (np.abs(q_clean) == 1)
-    b_idx = np.flatnonzero(xtalk_mask & safe_plat)
-    n_bridged = 0
-    if len(b_idx) > 0:
-        splits = np.where(np.diff(b_idx) > 1)[0] + 1
-        max_span = max(32, int(round(0.0035 * sr)))
-        for run in np.split(b_idx, splits):
-            i0, i1 = int(run[0]), int(run[-1]) + 1
-            if (i1 - i0) > max_span:
-                continue
-            m_lo, m_hi = max(0, i0 - 4), min(N, i1 + 4)
-            if np.min(q_clean[m_lo:m_hi]) != np.max(q_clean[m_lo:m_hi]):
-                continue
-            v_l = float(np.median(v_clean[max(0, i0 - 6):max(1, i0)])) if i0 > 0 else float(q_clean[i0])
-            v_r = float(np.median(v_clean[min(N - 1, i1):min(N, i1 + 6)])) if i1 < N else v_l
-            v_clean[i0:i1] = np.linspace(v_l, v_r, i1 - i0)
-            n_bridged += 1
-
-    return v_clean, q_clean, n_bridged
+    v_clean, n_bridged = _bridge_xtalk_spans(v_rest, q_clean, xtalk_mask, sr)
+    return (v_clean, q_clean, n_bridged, echo_120 & in_wide_plateau) if return_mask else (v_clean, q_clean, n_bridged)
 
 
 def load_trained_model(
@@ -377,8 +404,8 @@ def infer_full_stream(
             v_rest[deep_idle] *= 0.05
             c_rest[deep_idle] = 0.0
 
-    v_rest, q_ab, _ = suppress_phase_c_echo_crosstalk(
-        mono_in, v_rest, p_rest, f1_rest, T1_samples_hint, sr, switch_penalty
+    v_rest, q_ab, _, xtalk_mask = suppress_phase_c_echo_crosstalk(
+        mono_in, v_rest, p_rest, f1_rest, T1_samples_hint, sr, switch_penalty, return_mask=True
     )
 
     if len(v_rest) >= 2048:
@@ -389,92 +416,176 @@ def infer_full_stream(
         v_rest = v_rest - np.clip(act_env * 2.5, 0.0, 0.88) * base_drift
 
     # -----------------------------------------------------------------------
-    # Complementary Sub-Sample High-Band Crossover & Ultra-Narrow Pulse Recovery
+    # Coherence-Gated Complex Transfer-Function Wiener Deconvolution & Narrow-Pulse Recovery
     # -----------------------------------------------------------------------
-    # In asynchronous high-carrier / ultra-low-duty startup & braking (e.g. 800..2800 Hz carrier,
-    # 1..3-sample 20..60 us pulses), discrete 48 kHz classification drops sub-40us pulses to zero
-    # (causing startup/stop audio cutouts!) and introduces 48 kHz grid-quantization buzz (-25 dB).
-    # By combining Neural DC..340 Hz baseline restoration with Gain-Matched Denoised >340 Hz sub-sample
-    # edges where SNR is high & modulation is asynchronous, we achieve:
-    #   1) Zero startup/stop cutouts in BOTH analog_line.wav and digital_line.wav;
-    #   2) Alias-free silky-smooth asynchronous carrier audio in analog_line.wav with flat 0/+1/-1 pedestals!
-    if len(v_rest) >= int(0.4 * sr) and sr >= 16000:
-        f_xo = min(320.0, sr * 0.12)
-        sos_lp = signal.butter(2, f_xo, "lp", fs=sr, output="sos")
-        sos_lp_sub = signal.butter(2, min(85.0, sr * 0.05), "lp", fs=sr, output="sos")
-        sos_hp = signal.butter(2, f_xo, "hp", fs=sr, output="sos")
-        v_lp_320 = signal.sosfiltfilt(sos_lp, v_rest)
-        v_lp_85 = signal.sosfiltfilt(sos_lp_sub, v_rest)
-        m_hp = signal.sosfiltfilt(sos_hp, mono_in.astype(np.float64))
+    # Identifies the exact complex recorder transfer function H_rec(f) = S_yq(f) / S_qq(f)
+    # (capturing exact 1st/2nd-order AC-coupling RC poles & phase shifts + eddy-current rolloff),
+    # then applies a zero-phase Linkwitz-Riley 4th-order complementary crossover at f_xo = 165 Hz:
+    #   V_analog(f) = W_LP(f) * V_neural(f) + (1 - W_LP(f)) * H_inv(f) * Y_denoised(f)
+    # Eliminates double-high-pass RC horns (/\) and mid-pulse trenches while preserving 100%
+    # alias-free sub-sample carrier pulses across 0..4s startup, async sweeps, and braking stops!
+    if len(v_rest) >= int(0.5 * sr) and sr >= 16000:
+        nfft_d = 8192 if sr >= 32000 else 4096
+        hop_d = nfft_d // 4
+        win_d = np.hanning(nfft_d)
+        pad_d = nfft_d // 2
 
-        # Smooth time-varying local step-height normalization for m_hp so neither loud mid-speed async
-        # clips at +-1.35 nor quiet startup/stop carriers get under-scaled!
-        blk = max(256, int(0.045 * sr))
-        n_b = len(v_rest) // blk
-        if n_b >= 4:
-            mh_b = m_hp[:n_b * blk].reshape(n_b, blk)
-            b_rms = np.sqrt(np.mean(mh_b ** 2, axis=1))
-            b_p992 = np.percentile(np.abs(mh_b), 99.2, axis=1)
-            b_med = np.median(np.abs(mh_b), axis=1) + 1e-9
+        # Where q_ab has resolved pulses (local 25ms duty >= 0.16), blend 70% q_ab + 30% v_rest
+        # for the <165 Hz low-frequency shelf so H_inv*Y (calibrated against q_ab) joins seamlessly at unit +-1.0 plateau height!
+        loc_q_duty = ndimage.uniform_filter1d((np.abs(q_ab) > 0).astype(np.float64), size=max(64, int(0.025 * sr)))
+        q_w_lp = np.clip((loc_q_duty - 0.12) / 0.16, 0.0, 0.75)
+        v_lp_src = (1.0 - q_w_lp) * v_rest.astype(np.float64) + q_w_lp * q_ab.astype(np.float64)
 
-            if active_gate_hint is not None and len(active_gate_hint) == orig_len:
-                act_b = np.mean(active_gate_hint[:n_b * blk].reshape(n_b, blk), axis=1)
-                idle_b = act_b < 0.12
-                if int(np.sum(idle_b)) >= 4:
-                    noise_fl = float(np.median(b_p992[idle_b])) * 1.45
+        yp = np.pad(mono_in.astype(np.float64), (pad_d, pad_d + hop_d), mode="reflect")
+        vp = np.pad(v_lp_src, (pad_d, pad_d + hop_d), mode="reflect")
+        qp = np.pad(q_ab.astype(np.float64), (pad_d, pad_d + hop_d), mode="reflect")
+
+        yf_raw = np.lib.stride_tricks.sliding_window_view(yp, nfft_d)[::hop_d]
+        vf_raw = np.lib.stride_tricks.sliding_window_view(vp, nfft_d)[::hop_d]
+        qf_raw = np.lib.stride_tricks.sliding_window_view(qp, nfft_d)[::hop_d]
+
+        yf = yf_raw * win_d[None, :]
+        vf = vf_raw * win_d[None, :]
+        qf = qf_raw * win_d[None, :]
+
+        q_duty_f = np.mean(np.abs(qf_raw) > 0.5, axis=1)
+        good_f = q_duty_f > 0.22
+        if int(np.sum(good_f)) < 3:
+            good_f = q_duty_f > 0.05
+
+        if int(np.sum(good_f)) >= 2:
+            Y_cal = np.fft.rfft(yf[good_f], axis=1)
+            Q_cal = np.fft.rfft(qf[good_f], axis=1)
+            Syq = np.mean(Y_cal * np.conj(Q_cal), axis=0)
+            Sqq = np.mean(np.abs(Q_cal) ** 2, axis=0)
+            Syy = np.mean(np.abs(Y_cal) ** 2, axis=0)
+
+            ker = np.hanning(13)[1:-1]
+            ker /= np.sum(ker)
+            Syq_s = np.convolve(Syq.real, ker, mode="same") + 1j * np.convolve(Syq.imag, ker, mode="same")
+            Sqq_s = np.convolve(Sqq, ker, mode="same")
+            Syy_s = np.convolve(Syy, ker, mode="same")
+            freqs_d = np.fft.rfftfreq(nfft_d, 1.0 / sr)
+
+            # Mid-band magnitude-squared coherence gamma^2(f) on excited bins in [450..2400 Hz] gates out extreme noisy clips
+            sqq_max = float(np.max(Sqq_s)) + 1e-18
+            coh2 = (np.abs(Syq_s) ** 2) / (Syy_s * Sqq_s + 1e-18)
+            mid_c = (freqs_d >= 450.0) & (freqs_d <= 2400.0)
+            mid_exc = mid_c & (Sqq_s > 4e-4 * sqq_max)
+            coh_eval = mid_exc if int(np.sum(mid_exc)) >= 4 else mid_c
+            med_coh = float(np.percentile(coh2[coh_eval], 75)) if np.any(coh_eval) else 0.0
+
+            if med_coh >= 0.28:
+                # Estimate smooth physical analog transfer function H_rec(f) across excited coherent harmonic bins
+                # so constant-speed clips (sparse harmonic comb in Sqq_s) never suffer inter-harmonic H_rec dropouts!
+                exc = (
+                    (freqs_d >= 28.0)
+                    & (freqs_d <= min(7200.0, sr * 0.42))
+                    & (Sqq_s > 3.5e-4 * sqq_max)
+                    & (coh2 >= 0.24)
+                )
+                if int(np.sum(exc)) >= 6:
+                    H_exc = Syq_s[exc] / (Sqq_s[exc] + 1e-15)
+                    mag_exc = np.abs(H_exc) + 1e-12
+                    u_exc = H_exc / mag_exc
+                    lf_all = np.log(np.maximum(freqs_d, 1.0))
+                    lf_exc = np.log(freqs_d[exc])
+                    mag_interp = np.exp(np.interp(lf_all, lf_exc, np.log(mag_exc)))
+                    ur_interp = np.interp(lf_all, lf_exc, u_exc.real)
+                    ui_interp = np.interp(lf_all, lf_exc, u_exc.imag)
+                    u_norm = np.hypot(ur_interp, ui_interp) + 1e-12
+                    H_rec = mag_interp * ((ur_interp + 1j * ui_interp) / u_norm)
                 else:
-                    noise_fl = 0.045 * float(np.percentile(b_p992, 85))
-            else:
-                noise_fl = 0.045 * float(np.percentile(b_p992, 85))
-            snr_b = b_p992 / (noise_fl + 1e-7)
+                    H_rec = Syq_s / (Sqq_s + 1.5e-4 * sqq_max + 1e-15)
 
-            # Target pulse peak of high-pass component is ~0.78 in low-duty startup and ~0.62 in 50%-duty async
-            qb = q_ab[:n_b * blk].reshape(n_b, blk)
-            duty_b = np.mean(np.abs(qb) > 0, axis=1)
-            edg_rate_b = np.sum(qb[:, 1:] != qb[:, :-1], axis=1) / (blk / sr)
+                H_mag2 = np.abs(H_rec) ** 2
+                h_ref2 = float(np.median(H_mag2[(freqs_d >= 500.0) & (freqs_d <= 2200.0)])) + 1e-15
 
-            target_pk_b = np.clip(0.82 - 0.32 * duty_b, 0.55, 0.84)
-            # Soft noise-floor denominator prevents amplifying true station-stop hiss
-            denom_b = np.maximum(b_p992, max(noise_fl * 2.2, 0.14 * float(np.percentile(b_p992, 88))))
-            g_b = ndimage.median_filter(target_pk_b / (denom_b + 1e-9), size=min(n_b | 1, 7))
+                # Exact AC-coupling pole inversion in 80..2200 Hz, smooth Wiener rolloff above 3.5 kHz
+                nsr = 0.006 * h_ref2 + 0.30 * h_ref2 * ((freqs_d / 4400.0) ** 3)
+                H_inv = np.conj(H_rec) / (H_mag2 + nsr + 1e-18)
 
-            t_b = (np.arange(n_b) + 0.5) * blk
-            idx_full = np.arange(len(v_rest))
-            g_t = ndimage.uniform_filter1d(np.interp(idx_full, t_b, g_b), size=2 * blk)
-            m_hp_scaled = np.clip(m_hp * g_t, -1.10, 1.10)
-            if active_gate_hint is not None and len(active_gate_hint) == orig_len:
-                m_hp_scaled *= np.clip(active_gate_hint * 1.30, 0.0, 1.0)
+                g_1k = float(np.median(np.abs(H_inv[(freqs_d >= 700.0) & (freqs_d <= 1600.0)]))) + 1e-12
+                max_g_curve = g_1k * (1.28 + 5.80 / (1.0 + (freqs_d / 950.0) ** 3))
+                mag_inv = np.abs(H_inv)
+                H_inv = np.where(mag_inv > max_g_curve, H_inv * (max_g_curve / (mag_inv + 1e-15)), H_inv)
+                H_inv *= np.exp(-0.5 * (freqs_d / min(12000.0, sr * 0.44)) ** 6)
+                H_inv[0] = 0.0
 
-            # Blend v_lp_85 (ultra-clean fundamental pedestal without 80..320Hz choppy q_ab transients!) when duty < 18%
-            low_d_w = ndimage.uniform_filter1d(np.interp(idx_full, t_b, np.clip((0.22 - duty_b) / 0.16, 0.0, 1.0)), size=blk)
-            v_lp_clean = (1.0 - low_d_w) * v_lp_320 + low_d_w * (0.35 * v_lp_85)
+                f_xo = 160.0
+                W_lp = 1.0 / (1.0 + (np.maximum(freqs_d, 1e-3) / f_xo) ** 4)
+                W_hp = 1.0 - W_lp
 
-            is_async_or_lowduty = (duty_b < 0.62) | (edg_rate_b > 1520.0)
-            has_clean_carrier = snr_b >= 2.6
+                Y_all = np.fft.rfft(yf, axis=1)
+                V_all = np.fft.rfft(vf, axis=1)
+                V_hat_f = W_lp[None, :] * V_all + (W_hp * H_inv)[None, :] * Y_all
+                ir = np.fft.irfft(V_hat_f, n=nfft_d, axis=1) * win_d[None, :]
 
-            # Use 1.00 weight (100% sub-sample carrier + smooth neural DC pedestal) in async/startup zones
-            # so choppy 48kHz discrete q_ab transitions NEVER bleed click/sputter noise into analog_line.wav!
-            w_comp_b = np.where(is_async_or_lowduty & has_clean_carrier, 1.0, 0.0)
-            w_comp = ndimage.uniform_filter1d(np.interp(idx_full, t_b, w_comp_b), size=2 * blk)
+                vd_acc = np.zeros(len(yp), dtype=np.float64)
+                wd_acc = np.zeros(len(yp), dtype=np.float64)
+                for i_f in range(len(ir)):
+                    p0 = i_f * hop_d
+                    vd_acc[p0:p0 + nfft_d] += ir[i_f]
+                    wd_acc[p0:p0 + nfft_d] += win_d ** 2
+                v_deconv = (vd_acc / np.maximum(wd_acc, 1e-9))[pad_d:pad_d + orig_len]
+                if active_gate_hint is not None and len(active_gate_hint) == orig_len:
+                    v_deconv *= np.clip(active_gate_hint * 1.35, 0.0, 1.0)
 
-            v_comp = np.clip(v_lp_clean + m_hp_scaled, -1.08, 1.08)
-            v_rest = (1.0 - w_comp) * v_rest + w_comp * v_comp
+                coh_w = float(np.clip((med_coh - 0.28) / 0.35, 0.0, 1.0))
 
-            # Recover dropped ultra-narrow (1..3-sample) periodic carrier pulses in digital q_ab across startup/stop!
-            low_duty_zone = np.interp(idx_full, t_b, ((duty_b < 0.20) & has_clean_carrier).astype(np.float64)) > 0.35
-            if np.any(low_duty_zone):
-                med_t = np.interp(idx_full, t_b, b_med * g_b)
-                thr_t = np.maximum(0.24, np.minimum(0.42, 3.0 * med_t))
-                pos_env = ndimage.maximum_filter1d(np.maximum(0.0, m_hp_scaled), size=max(48, int(0.008 * sr)))
-                neg_env = ndimage.maximum_filter1d(np.maximum(0.0, -m_hp_scaled), size=max(48, int(0.008 * sr)))
-                pol_pref = v_lp_clean + 0.45 * (pos_env - neg_env)
-                # When pos & neg peaks are nearly symmetric (e.g. 2.75 kHz 0Hz pre-excitation), follow instantaneous pulse sign!
-                add_pos = low_duty_zone & (q_ab == 0) & (v_comp > thr_t) & (pol_pref >= -0.14)
-                add_neg = low_duty_zone & (q_ab == 0) & (v_comp < -thr_t) & (pol_pref <= 0.14)
-                if np.any(add_pos):
-                    q_ab[add_pos] = 1
-                if np.any(add_neg):
-                    q_ab[add_neg] = -1
+                # On wide synchronous plateaus (where |v_deconv - q_ab| < 0.22 and q_ab is resolved),
+                # gently damp small pickup hiss ripple while keeping 100% of deconvolved sub-sample edges & narrow pulses!
+                blk = max(256, int(0.045 * sr))
+                n_b = orig_len // blk
+                if n_b >= 4:
+                    qb = q_ab[:n_b * blk].reshape(n_b, blk)
+                    duty_b = np.mean(np.abs(qb) > 0, axis=1)
+                    edg_rate_b = np.sum(qb[:, 1:] != qb[:, :-1], axis=1) / (blk / sr)
+                    t_b = (np.arange(n_b) + 0.5) * blk
+                    idx_full = np.arange(orig_len)
+                    sync_plat_w = ndimage.uniform_filter1d(
+                        np.interp(idx_full, t_b, ((duty_b >= 0.52) & (edg_rate_b < 1550.0)).astype(np.float64)),
+                        size=blk,
+                    )
+
+                    # Bridge narrow (+-120 deg) Phase-C crosstalk needles strictly inside flat synchronous plateaus
+                    if xtalk_mask is not None and np.any(xtalk_mask):
+                        deconv_xtalk_needles = xtalk_mask & (np.abs(v_deconv - q_ab.astype(np.float64)) > 0.22)
+                        if np.any(deconv_xtalk_needles):
+                            dil_n = max(3, int(round(0.00014 * sr)))
+                            needle_m = ndimage.maximum_filter1d(deconv_xtalk_needles.astype(np.uint8), size=2 * dil_n + 1) > 0
+                            v_deconv, _ = _bridge_xtalk_spans(v_deconv, q_ab, needle_m, sr, max_dur_s=0.0022)
+
+                    # Soft dead-zone plateau polishing toward q_ab ONLY where difference is small (<0.24)
+                    diff_q = v_deconv - q_ab.astype(np.float64)
+                    small_rip = np.exp(-0.5 * (diff_q / 0.16) ** 4)
+                    v_polished = v_deconv - (0.72 * sync_plat_w * small_rip) * diff_q
+                    v_polished = np.clip(v_polished, -1.12, 1.12)
+                    v_rest = (1.0 - coh_w) * v_rest + coh_w * v_polished
+
+                    # Also recover dropped 1..3-sample ultra-narrow startup/stop digital pulses in q_ab from v_deconv!
+                    vd_b = v_deconv[:n_b * blk].reshape(n_b, blk)
+                    b_p992 = np.percentile(np.abs(vd_b), 99.2, axis=1)
+                    b_med = np.median(np.abs(vd_b), axis=1) + 1e-9
+                    if active_gate_hint is not None and len(active_gate_hint) == orig_len:
+                        act_b = np.mean(active_gate_hint[:n_b * blk].reshape(n_b, blk), axis=1)
+                        idle_b = act_b < 0.12
+                        noise_fl = float(np.median(b_p992[idle_b])) * 1.45 if int(np.sum(idle_b)) >= 4 else (0.045 * float(np.percentile(b_p992, 85)))
+                    else:
+                        noise_fl = 0.045 * float(np.percentile(b_p992, 85))
+                    has_clean_c = (b_p992 / (noise_fl + 1e-7)) >= 2.6
+                    low_duty_zone = np.interp(idx_full, t_b, ((duty_b < 0.20) & has_clean_c).astype(np.float64)) > 0.35
+                    if np.any(low_duty_zone):
+                        thr_t = np.maximum(0.20, np.minimum(0.38, np.interp(idx_full, t_b, 3.2 * b_med)))
+                        pos_env = ndimage.maximum_filter1d(np.maximum(0.0, v_deconv), size=max(48, int(0.008 * sr)))
+                        neg_env = ndimage.maximum_filter1d(np.maximum(0.0, -v_deconv), size=max(48, int(0.008 * sr)))
+                        pol_pref = pos_env - neg_env
+                        add_pos = low_duty_zone & (q_ab == 0) & (v_deconv > thr_t) & (pol_pref >= -0.08)
+                        add_neg = low_duty_zone & (q_ab == 0) & (v_deconv < -thr_t) & (pol_pref <= 0.08)
+                        if np.any(add_pos):
+                            q_ab[add_pos] = 1
+                        if np.any(add_neg):
+                            q_ab[add_neg] = -1
 
     return v_rest, q_ab, p_rest, c_rest.astype(np.float32)
 
