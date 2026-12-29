@@ -42,6 +42,7 @@ class DenoiseReport:
     active_gate: np.ndarray        # (N,) float in [0, 1]
     spatial_psi_deg: float = 0.0   # Estimated off-axis 3-phase sensor angle (deg)
     T1_samples: np.ndarray | None = None  # Sub-sample fundamental period where periodic
+    period_conf: np.ndarray | None = None # Synchronous periodicity confidence in [0, 1]
     inpainted_burst_pct: float = 0.0      # Percentage of timeline reconstructed from flanking slanted lines
     inpainted_spans: list[tuple[float, float]] = field(default_factory=list)
     corruption_mask: np.ndarray | None = None  # (N,) float32 in [0, 1] marking burst-inpainted zones
@@ -597,6 +598,7 @@ def inpaint_burst_corrupted_spans(
 
     freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
     sw_bins = (freqs >= 95.0) & (freqs <= 6200.0)
+    hf_bins = (freqs >= 3500.0) & (freqs <= min(14500.0, 0.45 * sr))
     P_raw = (np.abs(Z[:, sw_bins]) ** 2).astype(np.float32)  # (T, F_sw)
     # Smooth power over 7 frames (~37 ms >= 1 fundamental AC cycle) so synchronous 5P/3P/1P
     # switching clumps vs flat plateaus NEVER look like false burst spikes!
@@ -605,17 +607,34 @@ def inpaint_burst_corrupted_spans(
     f_rms = np.sqrt(np.mean(P, axis=1) + 1e-16).astype(np.float64)
     f_rms_fast = np.sqrt(np.mean(ndimage.uniform_filter1d(P_raw, size=3, axis=0), axis=1) + 1e-16).astype(np.float64)
 
+    # High-band (>3.5 kHz) RMS and frame peak amplitude catch impulsive RF & arcing bursts
+    if np.any(hf_bins):
+        P_hf_raw = (np.abs(Z[:, hf_bins]) ** 2).astype(np.float32)
+        f_hf_sm = np.sqrt(np.mean(ndimage.uniform_filter1d(P_hf_raw, size=7, axis=0), axis=1) + 1e-16).astype(np.float64)
+        f_hf_fast = np.sqrt(np.mean(ndimage.uniform_filter1d(P_hf_raw, size=2, axis=0), axis=1) + 1e-16).astype(np.float64)
+    else:
+        f_hf_sm = f_rms
+        f_hf_fast = f_rms_fast
+    f_pk_raw = np.max(np.abs(frames[:, pad - hop // 2:pad + hop // 2]), axis=1).astype(np.float64)
+    f_pk_sm = ndimage.median_filter(f_pk_raw, size=9)
+    f_td_rms = np.sqrt(np.mean(frames[:, pad - hop // 2:pad + hop // 2] ** 2, axis=1) + 1e-16).astype(np.float64)
+    idle_td_rms = float(np.percentile(f_td_rms, 5))
+    act_td_rms = float(np.percentile(f_td_rms, 85)) + 1e-12
+    has_true_idle_floor = (idle_td_rms < 0.18 * act_td_rms) and (idle_td_rms > 1e-6)
+
     f_idx_s = np.minimum(N - 1, np.arange(T) * hop)
     act_f = act_samp[f_idx_s]
     f1_f = f1_samp[f_idx_s]
 
     anom_burst = np.zeros(T, dtype=bool)
+    anom_hf_spike = np.zeros(T, dtype=bool)
     anom_drop = np.zeros(T, dtype=bool)
 
     M_smooth = ndimage.uniform_filter1d(np.log1p(M / (np.percentile(f_rms, 85) + 1e-9)), size=3, axis=1)
     M_norm = M_smooth / (np.linalg.norm(M_smooth, axis=1, keepdims=True) + 1e-9)
 
-    for off_ms in (110.0, 235.0):
+    p85_rms = float(np.percentile(f_rms, 85))
+    for off_ms in (110.0, 235.0, 345.0):
         k_off = max(8, int(round((off_ms * 1e-3 * sr) / hop)))
         if T <= 2 * k_off + 6:
             continue
@@ -655,18 +674,32 @@ def inpaint_burst_corrupted_spans(
         rms_lo = np.minimum(rms_L, rms_R) + 1e-12
 
         sim_c = 0.5 * (np.sum(M_norm[idx_c] * mn_L, axis=1) + np.sum(M_norm[idx_c] * mn_R, axis=1))
-        is_burst = same_regime & (
+        non_slow_startup = (f1_f[idx_pick_L] >= 6.0) & (f1_f[idx_pick_R] >= 6.0) & (rms_hi > 0.20 * p85_rms)
+        is_burst = same_regime & non_slow_startup & (
             ((excess_ratio > 0.92) & ((sim_LR - sim_c) > 0.125))
             | (rms_c > 2.40 * rms_hi)
         )
-        is_drop = same_regime & (rms_lo > 0.08 * np.percentile(f_rms, 85)) & (rms_c < 0.22 * rms_lo)
+        # Impulsive RF / arcing burst: >3x high-band (>3.5kHz) explosion + >1.85x peak explosion vs clean flanks
+        hf_hi = np.maximum(f_hf_sm[idx_pick_L], f_hf_sm[idx_pick_R]) + 1e-12
+        pk_hi = np.maximum(f_pk_sm[idx_pick_L], f_pk_sm[idx_pick_R]) + 1e-12
+        is_hf_burst = same_regime & (f_hf_fast[idx_c] > 3.0 * hf_hi) & (f_pk_raw[idx_c] > 1.85 * pk_hi)
+
+        if off_ms <= 240.0:
+            is_drop = (
+                same_regime
+                & (f1_f[idx_pick_L] >= 10.0)
+                & (f1_f[idx_pick_R] >= 10.0)
+                & (rms_lo > 0.24 * p85_rms)
+                & (rms_c < 0.18 * rms_lo)
+            )
+            anom_drop[idx_c] |= is_drop
 
         anom_burst[idx_c] |= is_burst
-        anom_drop[idx_c] |= is_drop
+        anom_hf_spike[idx_c] |= is_hf_burst
 
-    anom = anom_burst | anom_drop
-    # Require >= 3 consecutive frames (>= 16 ms) so isolated 1-2 frame switching transients never false-trigger!
-    anom = ndimage.binary_opening(anom, structure=np.ones(3, dtype=bool))
+    anom_main = ndimage.binary_opening(anom_burst | anom_drop, structure=np.ones(3, dtype=bool))
+    anom_hf = ndimage.binary_opening(anom_hf_spike, structure=np.ones(2, dtype=bool))
+    anom = anom_main | anom_hf
     if not np.any(anom):
         return x, mask_out, 0.0, []
 
@@ -679,7 +712,7 @@ def inpaint_burst_corrupted_spans(
     splits = np.where(np.diff(idx_an) > 1)[0] + 1
     runs = np.split(idx_an, splits)
 
-    max_span_samps = int(round(max_span_s * sr))
+    max_span_samps = int(round(max(max_span_s, 0.46) * sr))
     min_span_samps = max(int(round(0.012 * sr)), hop)
     # 14.5 ms margin compensates half of the 1024-pt STFT window so clean anchors never touch burst/dropout edges!
     margin_samps = int(round(0.0145 * sr))
@@ -697,6 +730,25 @@ def inpaint_burst_corrupted_spans(
         # Must have sufficient flanking clean room (>= 45 ms on both sides)
         if i0 < int(0.045 * sr) or (N - i1) < int(0.045 * sr):
             continue
+
+        # CRITICAL PHYSICAL GUARD: Distinguish real traction power cutoffs (牵引断电 / 过分相 / 惰行关断)
+        # from true microphone/pickup dropouts! Only check pure-dropout runs (never loud RF/arcing bursts).
+        is_pure_drop_run = bool(np.any(anom_drop[run])) and not bool(np.any(anom_burst[run] | anom_hf_spike[run]))
+        if is_pure_drop_run:
+            core_a = min(N - 1, int(run[0]) * hop + hop)
+            core_b = max(core_a + 1, min(N, int(run[-1]) * hop))
+            core_rms = float(np.sqrt(np.mean(x[core_a:core_b] ** 2))) if core_b > core_a else 0.0
+            if has_true_idle_floor and core_rms >= 0.72 * idle_td_rms:
+                continue
+            r_s0 = max(0, int(run[-1]) * hop)
+            r_s1 = min(N, r_s0 + int(0.060 * sr))
+            st_0 = min(N, r_s0 + int(0.085 * sr))
+            st_1 = min(N, r_s0 + int(0.320 * sr))
+            if (r_s1 - r_s0) >= 64 and (st_1 - st_0) >= 256:
+                pk_reign = float(np.max(np.abs(x[r_s0:r_s1])))
+                pk_steady = float(np.percentile(np.abs(x[st_0:st_1]), 99.5)) + 1e-12
+                if pk_reign > 1.25 * pk_steady:
+                    continue
 
         y_rep = _reconstruct_span_from_flanking_slanted_lines(x, i0, i1, sr, f1_samp)
 
@@ -990,6 +1042,7 @@ def track_slanted_f1_and_denoise_stft(
     harm_forbid = [2, 3, 4, 6, 8, 9, 10, 12, 14, 15, 16, 18]
     score_harm = np.zeros((T, G), dtype=np.float32)
     hit_count = np.zeros((T, G), dtype=np.float32)
+    low_ord_support = np.zeros((T, G), dtype=np.float32)
 
     for h_ord, hw in harm_pos:
         bins_h = np.round((h_ord * f_grid) / df).astype(np.int32)
@@ -999,6 +1052,15 @@ def track_slanted_f1_and_denoise_stft(
             pk = np.maximum(ridge_norm[:, bv], np.maximum(ridge_norm[:, bv - 1], ridge_norm[:, bv + 1]))
             score_harm[:, valid] += hw * np.log1p(4.0 * pk)
             hit_count[:, valid] += (pk > 0.18).astype(np.float32)
+            if h_ord in (5, 7):
+                low_ord_support[:, valid] = np.maximum(low_ord_support[:, valid], pk)
+
+    bins_h1 = np.round(f_grid / df).astype(np.int32)
+    valid_h1 = (bins_h1 >= 2) & (bins_h1 < F_sal - 1)
+    if np.any(valid_h1):
+        bv1 = bins_h1[valid_h1]
+        pk1 = np.maximum(ridge_norm[:, bv1], np.maximum(ridge_norm[:, bv1 - 1], ridge_norm[:, bv1 + 1]))
+        low_ord_support[:, valid_h1] = np.maximum(low_ord_support[:, valid_h1], pk1)
 
     for h_bad in harm_forbid:
         bins_b = np.round((h_bad * f_grid) / df).astype(np.int32)
@@ -1009,10 +1071,12 @@ def track_slanted_f1_and_denoise_stft(
             score_harm[:, valid] -= 0.42 * np.log1p(4.0 * pk_b)
 
     score_harm = np.maximum(0.0, score_harm) * np.clip((hit_count - 1.5) / 2.5, 0.15, 1.0)
+    hi_f_mask = f_grid > 38.0
+    score_harm[:, hi_f_mask] *= np.clip((low_ord_support[:, hi_f_mask] - 0.04) / 0.14, 0.12, 1.0)
 
-    cand_fcs = [420.0, 450.0, 500.0, 525.0, 600.0, 750.0, 840.0, 1000.0, 1100.0, 1350.0, 1500.0, 2000.0, 2750.0]
+    cand_fcs = [420.0, 450.0, 500.0, 520.0, 525.0, 600.0, 750.0, 840.0, 1000.0, 1040.0, 1100.0, 1350.0, 1500.0, 2000.0, 2750.0]
     score_vfan = np.zeros((T, G), dtype=np.float32)
-    f_v_mask = (f_grid >= 5.5) & (f_grid <= 36.0)
+    f_v_mask = (f_grid >= 5.5) & (f_grid <= 46.0)
     f_sub = f_grid[f_v_mask]
 
     for fc0 in cand_fcs:
@@ -1025,18 +1089,35 @@ def track_slanted_f1_and_denoise_stft(
         b_m4 = np.round((fc0 - 4.0 * f_sub) / df).astype(np.int32)
         b_p4 = np.round((fc0 + 4.0 * f_sub) / df).astype(np.int32)
         ok = (b_m4 >= 4) & (b_p4 < F_sal - 2)
-        if not np.any(ok):
-            continue
-        e_m2 = np.maximum(ridge_norm[:, b_m2[ok]], ridge_norm[:, b_m2[ok] - 1])
-        e_p2 = np.maximum(ridge_norm[:, b_p2[ok]], ridge_norm[:, b_p2[ok] + 1])
-        e_m4 = np.maximum(ridge_norm[:, b_m4[ok]], ridge_norm[:, b_m4[ok] - 1])
-        e_p4 = np.maximum(ridge_norm[:, b_p4[ok]], ridge_norm[:, b_p4[ok] + 1])
-        pair2 = np.maximum(0.0, np.sqrt(e_m2 * e_p2) - 0.85 * center_val)
-        pair4 = np.maximum(0.0, np.sqrt(e_m4 * e_p4) - 0.65 * center_val)
-        v_sc = 1.15 * np.log1p(4.0 * pair2) + 0.85 * np.log1p(4.0 * pair4)
-        cur = score_vfan[:, f_v_mask]
-        cur[:, ok] = np.maximum(cur[:, ok], v_sc)
-        score_vfan[:, f_v_mask] = cur
+        if np.any(ok):
+            e_m2 = np.maximum(ridge_norm[:, b_m2[ok]], ridge_norm[:, b_m2[ok] - 1])
+            e_p2 = np.maximum(ridge_norm[:, b_p2[ok]], ridge_norm[:, b_p2[ok] + 1])
+            e_m4 = np.maximum(ridge_norm[:, b_m4[ok]], ridge_norm[:, b_m4[ok] - 1])
+            e_p4 = np.maximum(ridge_norm[:, b_p4[ok]], ridge_norm[:, b_p4[ok] + 1])
+            pair2 = np.maximum(0.0, np.sqrt(e_m2 * e_p2) - 0.85 * center_val)
+            pair4 = np.maximum(0.0, np.sqrt(e_m4 * e_p4) - 0.65 * center_val)
+            v_sc = 1.15 * np.log1p(4.0 * pair2) + 0.85 * np.log1p(4.0 * pair4)
+            cur = score_vfan[:, f_v_mask]
+            cur[:, ok] = np.maximum(cur[:, ok], v_sc)
+            score_vfan[:, f_v_mask] = cur
+
+        if fc0 >= 700.0:
+            b_m1 = np.round((fc0 - 1.0 * f_sub) / df).astype(np.int32)
+            b_p1 = np.round((fc0 + 1.0 * f_sub) / df).astype(np.int32)
+            b_m3 = np.round((fc0 - 3.0 * f_sub) / df).astype(np.int32)
+            b_p3 = np.round((fc0 + 3.0 * f_sub) / df).astype(np.int32)
+            ok2 = (b_m3 >= 4) & (b_p3 < F_sal - 2)
+            if np.any(ok2):
+                e_m1 = np.maximum(ridge_norm[:, b_m1[ok2]], ridge_norm[:, b_m1[ok2] - 1])
+                e_p1 = np.maximum(ridge_norm[:, b_p1[ok2]], ridge_norm[:, b_p1[ok2] + 1])
+                e_m3 = np.maximum(ridge_norm[:, b_m3[ok2]], ridge_norm[:, b_m3[ok2] - 1])
+                e_p3 = np.maximum(ridge_norm[:, b_p3[ok2]], ridge_norm[:, b_p3[ok2] + 1])
+                pair1 = np.maximum(0.0, np.sqrt(e_m1 * e_p1) - 0.80 * center_val)
+                pair3 = np.maximum(0.0, np.sqrt(e_m3 * e_p3) - 0.65 * center_val)
+                v_sc2 = 1.35 * np.log1p(4.0 * pair1) + 0.70 * np.log1p(4.0 * pair3)
+                cur = score_vfan[:, f_v_mask]
+                cur[:, ok2] = np.maximum(cur[:, ok2], v_sc2)
+                score_vfan[:, f_v_mask] = cur
 
     score_tot = score_harm + score_vfan
 
@@ -1055,14 +1136,16 @@ def track_slanted_f1_and_denoise_stft(
         g_rms = np.clip((sw_rms - thr_rms) / (0.09 * (sw_p90 - sw_min) + 1e-12), 0.0, 1.0)
         thr_pk = pk_min + 0.035 * (pk_p90 - pk_min)
         g_pk = np.clip((sw_pk - thr_pk) / (0.06 * (pk_p90 - pk_min) + 1e-12), 0.0, 1.0)
-        act_frame = np.maximum(g_rms, 0.90 * g_pk)
+        g_snr_rms = np.clip((sw_rms - 2.6 * sw_min) / (1.8 * sw_min + 1e-12), 0.0, 1.0)
+        g_snr_pk = np.clip((sw_pk - 3.8 * pk_min) / (2.5 * pk_min + 1e-12), 0.0, 1.0)
+        act_frame = np.maximum(np.maximum(g_rms, 0.90 * g_pk), np.maximum(g_snr_rms, 0.90 * g_snr_pk))
     else:
         act_frame = np.ones(T, dtype=np.float64)
-    # Use morphological closing so brief <350ms signal dropouts inside an active run stay active!
-    act_bin = signal.medfilt((act_frame > 0.35).astype(np.float64), kernel_size=min(T | 1, 9))
-    act_bin = ndimage.binary_closing(act_bin > 0.5, structure=np.ones(min(T, 18), dtype=bool)).astype(np.float64)
+    # Keep active_gate crisp: only close 2-frame (~42ms) micro-glitches; NEVER bridge 100-380ms real traction cutoffs!
+    act_bin = signal.medfilt((act_frame > 0.35).astype(np.float64), kernel_size=min(T | 1, 5))
+    act_bin = ndimage.binary_closing(act_bin > 0.5, structure=np.ones(min(T, 3), dtype=bool)).astype(np.float64)
     act_frame = np.where(act_bin > 0.5, np.maximum(act_frame, 0.85), 0.0)
-    act_frame = np.clip(np.convolve(act_frame, np.ones(5) / 3.5, mode="same"), 0.0, 1.0)
+    act_frame = np.clip(np.convolve(act_frame, np.ones(3) / 2.2, mode="same"), 0.0, 1.0)
 
     low_power = (sw_rms < (sw_min + 0.14 * (sw_p90 - sw_min))) & (act_frame > 0.25)
 
@@ -1116,7 +1199,9 @@ def track_slanted_f1_and_denoise_stft(
     rumble_pct = 0.0
     if remove_rumble:
         ridge_conf = np.max(norm_sc, axis=1) > 0.25
-        f_cut_t = np.where((f1_frame > 16.0) & ridge_conf, np.maximum(2.0, 0.68 * f1_frame), 2.0)[:, None]
+        sel_low_sup = low_ord_support[np.arange(T), f_idx]
+        sync_f1_ok = (sel_low_sup > 0.14) | (f1_frame <= 28.0)
+        f_cut_t = np.where((f1_frame > 18.0) & ridge_conf & sync_f1_ok, np.maximum(2.0, 0.65 * f1_frame), 2.0)[:, None]
         f_2d = freqs[None, :].astype(np.float32)
         f_cut_32 = f_cut_t.astype(np.float32)
         gain_rumble = (f_2d ** 4) / (f_2d ** 4 + f_cut_32 ** 4 + 1e-12)
@@ -1219,10 +1304,41 @@ def denoise_em_recording(
         inp_pct = 0.0
         inp_spans = []
 
+    x_gate_src = x_inp_raw if (inpaint_bursts and inp_pct > 0.0) else x_declick
+    # High-resolution (~4 ms) traction-cutoff detector: accurately mutes genuine inverter power-off
+    # gaps (including brief 100-350 ms traction cutoffs & coasting edges) to +-4 ms precision without
+    # smearing boundaries or touching continuous recordings without true station-stop silence!
+    N_g = len(x_gate_src)
+    if N_g >= int(0.6 * sr):
+        hop_g = max(96, int(round(0.004 * sr)))
+        win_g = hop_g * 2
+        sos_hp_g = signal.butter(2, min(140.0, sr * 0.15), "hp", fs=sr, output="sos")
+        xg_hp = signal.sosfiltfilt(sos_hp_g, x_gate_src.astype(np.float64))
+        pad_g = win_g // 2
+        xg_p = np.pad(xg_hp, (pad_g, pad_g + hop_g), mode="reflect")
+        f_g = np.lib.stride_tricks.sliding_window_view(xg_p, win_g)[::hop_g]
+        g_rms = np.sqrt(np.mean(f_g ** 2, axis=1) + 1e-16)
+        g_pk = np.max(np.abs(f_g), axis=1)
+        idle_r = float(np.percentile(g_rms, 5))
+        act_r = float(np.percentile(g_rms, 85)) + 1e-12
+        idle_p = float(np.percentile(g_pk, 5))
+        act_p = float(np.percentile(g_pk, 85)) + 1e-12
+        if idle_r < 0.12 * act_r and idle_p < 0.16 * act_p:
+            thr_r = max(3.2 * idle_r, 0.085 * act_r)
+            thr_p = max(3.8 * idle_p, 0.14 * act_p)
+            is_off_g = (g_rms <= thr_r) & (g_pk <= thr_p)
+            is_off_g = ndimage.binary_closing(is_off_g, structure=np.ones(3, dtype=bool))
+            is_off_g = ndimage.binary_opening(is_off_g, structure=np.ones(4, dtype=bool))
+            t_fg = np.arange(len(is_off_g)) * hop_g
+            off_s = np.interp(np.arange(N_g), t_fg, is_off_g.astype(np.float64))
+            if corr_mask is not None and len(corr_mask) == N_g:
+                off_s = np.where(corr_mask > 0.25, 0.0, off_s)
+            act_s = act_s * np.clip(1.0 - off_s, 0.0, 1.0)
+
     if f_deriv_hz > 0.0:
         y_inp = relocate_dvdt_pole(y_inp, sr, f_deriv_hz)
 
-    y_demix, psi_deg, T1_s, _pconf = track_subsample_T1_and_demix_spatial(y_inp, sr)
+    y_demix, psi_deg, T1_s, pconf = track_subsample_T1_and_demix_spatial(y_inp, sr)
     return y_demix, DenoiseReport(
         declicked_pct=click_pct,
         stationary_comb_pct=comb_pct,
@@ -1232,6 +1348,7 @@ def denoise_em_recording(
         active_gate=act_s,
         spatial_psi_deg=psi_deg,
         T1_samples=T1_s,
+        period_conf=pconf,
         inpainted_burst_pct=inp_pct,
         inpainted_spans=inp_spans,
         corruption_mask=corr_mask,

@@ -169,6 +169,7 @@ def suppress_phase_c_echo_crosstalk(
     T1_orig: np.ndarray | None,
     sr: int,
     switch_penalty: float,
+    period_conf: np.ndarray | None = None,
     return_mask: bool = False,
 ) -> tuple:
     """Eliminate 3rd-phase (Phase-C, +-120 deg) crosstalk spikes on wide clamped plateaus."""
@@ -188,6 +189,8 @@ def suppress_phase_c_echo_crosstalk(
     idx = np.arange(N, dtype=np.int64)
     tau = np.round(T1_orig / 3.0).astype(np.int64)
     valid = (T1_orig >= 24.0) & (idx - tau >= 0) & (idx + tau < N)
+    if period_conf is not None and len(period_conf) == N:
+        valid &= (period_conf >= 0.48)
     if not np.any(valid):
         return (v_rest, q_init, 0, None) if return_mask else (v_rest, q_init, 0)
 
@@ -264,6 +267,7 @@ def infer_full_stream(
     inpaint_bursts: bool = True,
     active_gate_hint: np.ndarray | None = None,
     T1_samples_hint: np.ndarray | None = None,
+    period_conf_hint: np.ndarray | None = None,
     corrupt_mask_hint: np.ndarray | None = None,
     dvdt_pole_hz_hint: float = 0.0,
     progress_cb: Callable[[float], None] | None = None,
@@ -280,6 +284,7 @@ def infer_full_stream(
         mono_in, dn_rep = denoise_em_recording(mono, sr, inpaint_bursts=inpaint_bursts)
         active_gate_hint = dn_rep.active_gate
         T1_samples_hint = dn_rep.T1_samples
+        period_conf_hint = dn_rep.period_conf
         corrupt_mask_hint = dn_rep.corruption_mask
         dvdt_pole_hz_hint = dn_rep.dvdt_pole_hz
     else:
@@ -382,16 +387,19 @@ def infer_full_stream(
         p_rest = p_orig / np.maximum(np.sum(p_orig, axis=1, keepdims=True), 1e-8)
 
     if active_gate_hint is not None and len(active_gate_hint) == orig_len:
-        deep_idle = active_gate_hint < 0.03
+        deep_idle = active_gate_hint < 0.08
         if np.any(deep_idle):
-            p_rest[deep_idle, 0] *= 0.05
-            p_rest[deep_idle, 2] *= 0.05
-            p_rest[deep_idle, 1] = 1.0 - (p_rest[deep_idle, 0] + p_rest[deep_idle, 2])
-            v_rest[deep_idle] *= 0.05
+            # Hard-mute verified traction-OFF silence so inpainting heads never hallucinate waves into cutoffs
+            p_rest[deep_idle, 0] = 1e-6
+            p_rest[deep_idle, 2] = 1e-6
+            p_rest[deep_idle, 1] = 1.0 - 2e-6
+            v_rest[deep_idle] = 0.0
+            f1_rest[deep_idle] = 0.0
             c_rest[deep_idle] = 0.0
 
     v_rest, q_ab, _, xtalk_mask = suppress_phase_c_echo_crosstalk(
-        mono_in, v_rest, p_rest, f1_rest, T1_samples_hint, sr, switch_penalty, return_mask=True
+        mono_in, v_rest, p_rest, f1_rest, T1_samples_hint, sr, switch_penalty,
+        period_conf=period_conf_hint, return_mask=True,
     )
 
     if len(v_rest) >= 2048:
@@ -466,13 +474,13 @@ def infer_full_stream(
             med_coh = float(np.percentile(coh2[coh_eval], 75)) if np.any(coh_eval) else 0.0
 
             if med_coh >= 0.78:
-                # Estimate smooth physical analog transfer function H_rec(f) across excited coherent harmonic bins
-                # so constant-speed clips (sparse harmonic comb in Sqq_s) never suffer inter-harmonic H_rec dropouts!
+                # Estimate smooth wideband complex transfer function H_rec(f) across excited coherent bins
+                # up to 16.5 kHz so high-quality wideband recordings never suffer artificial 4-7 kHz edge rounding!
                 exc = (
                     (freqs_d >= 28.0)
-                    & (freqs_d <= min(7200.0, sr * 0.42))
-                    & (Sqq_s > 3.5e-4 * sqq_max)
-                    & (coh2 >= 0.24)
+                    & (freqs_d <= min(16500.0, sr * 0.44))
+                    & (Sqq_s > 2.0e-5 * sqq_max)
+                    & (coh2 >= 0.20)
                 )
                 if int(np.sum(exc)) >= 6:
                     H_exc = Syq_s[exc] / (Sqq_s[exc] + 1e-15)
@@ -491,15 +499,20 @@ def infer_full_stream(
                 H_mag2 = np.abs(H_rec) ** 2
                 h_ref2 = float(np.median(H_mag2[(freqs_d >= 500.0) & (freqs_d <= 2200.0)])) + 1e-15
 
-                # Exact AC-coupling pole inversion in 80..2200 Hz, smooth Wiener rolloff above 3.5 kHz
-                nsr = 0.006 * h_ref2 + 0.30 * h_ref2 * ((freqs_d / 4400.0) ** 3)
+                # Coherence-adaptive regularization: zero artificial 4 kHz rolloff when HF coherence is high!
+                coh_sm = ndimage.uniform_filter1d(np.clip(coh2, 0.0, 1.0), size=15)
+                nsr = (
+                    0.005 * h_ref2
+                    + 0.18 * h_ref2 * ((1.0 - coh_sm) ** 2)
+                    + 0.06 * h_ref2 * ((freqs_d / 14500.0) ** 4)
+                )
                 H_inv = np.conj(H_rec) / (H_mag2 + nsr + 1e-18)
 
                 g_1k = float(np.median(np.abs(H_inv[(freqs_d >= 700.0) & (freqs_d <= 1600.0)]))) + 1e-12
-                max_g_curve = g_1k * (1.28 + 5.80 / (1.0 + (freqs_d / 950.0) ** 3))
+                max_g_curve = g_1k * (1.80 + 5.60 / (1.0 + (freqs_d / 950.0) ** 3))
                 mag_inv = np.abs(H_inv)
                 H_inv = np.where(mag_inv > max_g_curve, H_inv * (max_g_curve / (mag_inv + 1e-15)), H_inv)
-                H_inv *= np.exp(-0.5 * (freqs_d / min(12000.0, sr * 0.44)) ** 6)
+                H_inv *= np.exp(-0.5 * (freqs_d / min(17500.0, sr * 0.46)) ** 8)
                 H_inv[0] = 0.0
 
                 f_xo = 160.0
@@ -523,8 +536,6 @@ def infer_full_stream(
 
                 coh_w = float(np.clip((med_coh - 0.78) / 0.12, 0.0, 1.0))
 
-                # On wide synchronous plateaus (where |v_deconv - q_ab| < 0.22 and q_ab is resolved),
-                # gently damp small pickup hiss ripple while keeping 100% of deconvolved sub-sample edges & narrow pulses!
                 blk = max(256, int(0.045 * sr))
                 n_b = orig_len // blk
                 if n_b >= 4:
@@ -538,7 +549,6 @@ def infer_full_stream(
                         size=blk,
                     )
 
-                    # Bridge narrow (+-120 deg) Phase-C crosstalk needles strictly inside flat synchronous plateaus
                     if xtalk_mask is not None and np.any(xtalk_mask):
                         deconv_xtalk_needles = xtalk_mask & (np.abs(v_deconv - q_ab.astype(np.float64)) > 0.22)
                         if np.any(deconv_xtalk_needles):
@@ -546,19 +556,29 @@ def infer_full_stream(
                             needle_m = ndimage.maximum_filter1d(deconv_xtalk_needles.astype(np.uint8), size=2 * dil_n + 1) > 0
                             v_deconv, _ = _bridge_xtalk_spans(v_deconv, q_ab, needle_m, sr, max_dur_s=0.0022)
 
-                    # Soft dead-zone plateau polishing toward q_ab ONLY where difference is small (<0.24)
                     diff_q = v_deconv - q_ab.astype(np.float64)
                     small_rip = np.exp(-0.5 * (diff_q / 0.16) ** 4)
                     v_polished = v_deconv - (0.72 * sync_plat_w * small_rip) * diff_q
                     v_polished = np.clip(v_polished, -1.12, 1.12)
-                    # Inside burst-inpainted spans, preserve Stage-2 neural predicted waveform
-                    if corrupt_mask_hint is not None and len(corrupt_mask_hint) == orig_len:
-                        w_deconv = coh_w * (1.0 - np.clip(corrupt_mask_hint.astype(np.float64) * 1.20, 0.0, 0.90))
-                    else:
-                        w_deconv = coh_w
-                    v_rest = (1.0 - w_deconv) * v_rest + w_deconv * v_polished
 
-                    # Also recover dropped 1..3-sample ultra-narrow startup/stop digital pulses in q_ab from v_deconv!
+                    # Self-verifying sharpness guard: EMRestoreNet V4.3 already outputs razor-sharp 16 kHz
+                    # flat-plateau waveforms (RMSE ~0.007-0.02) on clean/AC-coupled recordings. ONLY blend
+                    # linear Wiener v_deconv globally if neural v_rest itself exhibits substantial residual
+                    # plateau distortion (>0.12 RMSE) AND v_polished provably lowers plateau error!
+                    dv_nn = np.abs(np.gradient(v_rest))
+                    act_q = np.abs(q_ab) > 0
+                    plat_m = act_q & (dv_nn < np.percentile(dv_nn, 68)) if np.any(act_q) else act_q
+                    rmse_nn = float(np.sqrt(np.mean((v_rest[plat_m] - q_ab[plat_m]) ** 2))) if np.any(plat_m) else 0.0
+                    rmse_dec = float(np.sqrt(np.mean((v_polished[plat_m] - q_ab[plat_m]) ** 2))) if np.any(plat_m) else 1.0
+                    if rmse_nn > 0.12 and rmse_dec < 0.85 * rmse_nn:
+                        if corrupt_mask_hint is not None and len(corrupt_mask_hint) == orig_len:
+                            w_deconv = coh_w * (1.0 - np.clip(corrupt_mask_hint.astype(np.float64) * 1.20, 0.0, 0.90))
+                        else:
+                            w_deconv = coh_w
+                        v_rest = (1.0 - w_deconv) * v_rest + w_deconv * v_polished
+
+                    # Always rescue dropped 1..3-sample ultra-narrow startup/stop pulses in low-duty (<14%) zones
+                    # strictly on the missed pulse ticks without ever rounding or adding noise to normal pulses!
                     vd_b = v_deconv[:n_b * blk].reshape(n_b, blk)
                     b_p992 = np.percentile(np.abs(vd_b), 99.2, axis=1)
                     b_med = np.median(np.abs(vd_b), axis=1) + 1e-9
@@ -569,9 +589,11 @@ def infer_full_stream(
                     else:
                         noise_fl = 0.045 * float(np.percentile(b_p992, 85))
                     has_clean_c = (b_p992 / (noise_fl + 1e-7)) >= 2.6
-                    low_duty_zone = np.interp(idx_full, t_b, ((duty_b < 0.20) & has_clean_c).astype(np.float64)) > 0.35
+                    low_duty_zone = np.interp(idx_full, t_b, ((duty_b < 0.14) & has_clean_c).astype(np.float64)) > 0.35
+                    if active_gate_hint is not None and len(active_gate_hint) == orig_len:
+                        low_duty_zone &= (active_gate_hint >= 0.15)
                     if np.any(low_duty_zone):
-                        thr_t = np.maximum(0.20, np.minimum(0.38, np.interp(idx_full, t_b, 3.2 * b_med)))
+                        thr_t = np.maximum(0.24, np.minimum(0.42, np.interp(idx_full, t_b, 3.6 * b_med)))
                         pos_env = ndimage.maximum_filter1d(np.maximum(0.0, v_deconv), size=max(48, int(0.008 * sr)))
                         neg_env = ndimage.maximum_filter1d(np.maximum(0.0, -v_deconv), size=max(48, int(0.008 * sr)))
                         pol_pref = pos_env - neg_env
@@ -579,8 +601,10 @@ def infer_full_stream(
                         add_neg = low_duty_zone & (q_ab == 0) & (v_deconv < -thr_t) & (pol_pref <= 0.08)
                         if np.any(add_pos):
                             q_ab[add_pos] = 1
+                            v_rest[add_pos] = np.maximum(v_rest[add_pos], np.clip(v_deconv[add_pos], 0.55, 1.0))
                         if np.any(add_neg):
                             q_ab[add_neg] = -1
+                            v_rest[add_neg] = np.minimum(v_rest[add_neg], np.clip(v_deconv[add_neg], -1.0, -0.55))
 
     return v_rest, q_ab, p_rest, c_rest.astype(np.float32)
 
@@ -747,6 +771,9 @@ def restore_file(
         if status_cb:
             status_cb("inferring", 0.25 + 0.55 * p, f"Neural inference {int(p * 100)}% ({dev})...")
 
+    # When Stage-1 pre_denoise already ran flanking-anchor burst inpainting, disable Stage-2 blind
+    # neural dropout hallucination so real traction power cutoffs never get painted over!
+    nn_inpaint = bool(inpaint_bursts and (not pre_denoise))
     v_rest, q_ab, _, corr_prob = infer_full_stream(
         model,
         mono_proc,
@@ -754,9 +781,10 @@ def restore_file(
         device=dev,
         switch_penalty=switch_penalty,
         pre_denoise=False,
-        inpaint_bursts=inpaint_bursts,
+        inpaint_bursts=nn_inpaint,
         active_gate_hint=(dn_rep.active_gate if dn_rep is not None else None),
         T1_samples_hint=(dn_rep.T1_samples if dn_rep is not None else None),
+        period_conf_hint=(dn_rep.period_conf if dn_rep is not None else None),
         corrupt_mask_hint=(dn_rep.corruption_mask if dn_rep is not None else None),
         dvdt_pole_hz_hint=f_deriv_hz,
         progress_cb=_on_prog,
@@ -783,7 +811,10 @@ def restore_file(
         status_cb("exporting", 0.84, "Reconstructing 3-phase bridge gates & exporting WAV/CSV...")
 
     f1_wav = track_instantaneous_f1(v_rest, sr)
-    f1_track = np.where(dn_rep.f1_track_hz > 2.0, dn_rep.f1_track_hz, f1_wav) if dn_rep is not None else f1_wav
+    if dn_rep is not None:
+        f1_track = np.where((f1_wav > 2.5) & (dn_rep.active_gate > 0.25), f1_wav, dn_rep.f1_track_hz)
+    else:
+        f1_track = f1_wav
     gates = reconstruct_3phase_gates(q_ab, v_rest, f1_track, sr)
 
     raw_wav = out_p / f"{pref}_raw_input.wav"

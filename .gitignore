@@ -9,6 +9,8 @@ env/
 # Runtime caches, uploads & session outputs
 .cache/
 outputs/
+data/*.npz
+data/*.npy
 *.pkf
 *.tmp
 
