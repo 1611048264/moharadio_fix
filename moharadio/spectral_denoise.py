@@ -893,7 +893,7 @@ def track_subsample_T1_and_demix_spatial(
     raw_sp = float(np.mean(np.sqrt(np.abs(d0_c) + 1e-9)) ** 2 / (np.sqrt(np.mean(d0_c ** 2)) + 1e-12))
     best_sp = raw_sp
     best_psi = 0.0
-    for psi_deg in np.linspace(-24.0, 24.0, 97):
+    for psi_deg in np.linspace(-30.0, 30.0, 121):
         pr = np.deg2rad(psi_deg)
         g_try = np.cos(pr) * d0_c - (np.sin(pr) / np.sqrt(3.0)) * dd_c
         sp = float(np.mean(np.sqrt(np.abs(g_try) + 1e-9)) ** 2 / (np.sqrt(np.mean(g_try ** 2)) + 1e-12))
@@ -999,15 +999,29 @@ def track_slanted_f1_and_denoise_stft(
         bg_q = ndimage.median_filter(q_low, size=29)
         stat_tonal = np.maximum(0.0, q_low - 1.22 * bg_q)
 
-        sw_pre = np.sqrt(np.mean(mag[:, (freqs >= 240.0) & (freqs <= 4500.0)] ** 2, axis=1))
+        sw_band = (freqs >= 240.0) & (freqs <= 4500.0)
+        sw_pre = np.sqrt(np.mean(mag[:, sw_band] ** 2, axis=1))
         sw_p90_pre = float(np.percentile(sw_pre, 90)) + 1e-12
+        pk_pre = np.max(mag[:, sw_band], axis=1)
+        pk_p90_pre = float(np.percentile(pk_pre, 90)) + 1e-12
         bb_frame = np.median(mag[:, mid_m], axis=1)
-        idle_frames = (sw_pre <= 0.18 * sw_p90_pre) & (bb_frame <= 0.30 * float(np.percentile(bb_frame, 88)))
+        # Require GENUINE traction-OFF idle silence (both low RMS and low switching peaks,
+        # matching active_gate's criterion) so active low-duty startup/stop PWM carriers are
+        # NEVER misclassified as idle silence and self-notched out!
+        idle_frames = (
+            (sw_pre <= 0.12 * sw_p90_pre)
+            & (pk_pre <= 0.16 * pk_p90_pre)
+            & (bb_frame <= 0.30 * float(np.percentile(bb_frame, 88)))
+        )
         has_idle = int(np.sum(idle_frames)) >= 4
         if has_idle:
             idle_med = np.median(mag[idle_frames], axis=0).astype(np.float32)
             bg_idle = ndimage.median_filter(idle_med, size=29)
             idle_tonal = np.maximum(0.0, idle_med - 1.18 * bg_idle)
+            # Only treat idle tones as stationary interference when they persist across the
+            # whole recording (q_low >= 0.38 * idle_med), never transient startup/stop carriers!
+            idle_persist = q_low >= (0.38 * idle_med)
+            idle_tonal = np.where(idle_persist, idle_tonal, 0.0).astype(np.float32)
             stat_tonal = np.maximum(stat_tonal, idle_tonal)
 
         p85_t = np.percentile(mag, 85, axis=0).astype(np.float32) + 1e-12

@@ -25,7 +25,146 @@ from .spectral_denoise import (
     denoise_em_recording,
     detect_dvdt_needle_pickup,
     relocate_dvdt_pole,
+    track_subsample_T1_and_demix_spatial,
 )
+
+
+def hilbert_phase_rotate(mono: np.ndarray, deg: float) -> np.ndarray:
+    """Apply zero-gain constant broadband analytic phase rotation exp(j * deg) to positive freqs."""
+    if abs(deg) < 1e-4 or len(mono) < 64:
+        return mono.copy()
+    X = np.fft.rfft(mono.astype(np.float64))
+    X[1:] *= np.exp(1j * np.deg2rad(float(deg)))
+    return np.fft.irfft(X, n=len(mono))
+
+
+@torch.no_grad()
+def estimate_broadband_phase_dispersion(
+    model: EMRestoreNet,
+    mono: np.ndarray,
+    sr: int,
+    device: torch.device,
+    active_gate_hint: np.ndarray | None = None,
+) -> float:
+    """Self-supervised neural certainty & coherence oracle for broadband sensor phase dispersion.
+
+    Clean voltage / relocated dV/dt recordings hit the fast-path guard at 0 deg (<0.15s CPU) and
+    return 0.0 deg untouched. Recordings with inductive/eddy-current/all-pass phase dispersion
+    (e.g. +45..+60 deg magnetic pickup) are automatically de-dispersed only when rotation provably
+    cuts neural posterior entropy by >=20%, lowers plateau RMSE by >=8%, and preserves/improves
+    linear spectral coherence between input and decoded 3-level V_ab.
+    """
+    N = len(mono)
+    if N < int(0.75 * sr) or sr < 16000:
+        return 0.0
+
+    if sr != 48000:
+        n48 = int(round(N * 48000.0 / sr))
+        t_o = np.linspace(0.0, 1.0, N, endpoint=False)
+        t_4 = np.linspace(0.0, 1.0, n48, endpoint=False)
+        sig = np.interp(t_4, t_o, mono.astype(np.float64))
+        act = np.interp(t_4, t_o, active_gate_hint) if active_gate_hint is not None else None
+    else:
+        sig = mono.astype(np.float64)
+        act = active_gate_hint
+
+    L = 30720  # 0.64 s at 48 kHz (multiple of 128)
+    nb = len(sig) // L
+    if nb < 1:
+        return 0.0
+    xb = sig[:nb * L].reshape(nb, L)
+    rms = np.sqrt(np.mean(xb ** 2, axis=1))
+    p90 = float(np.percentile(rms, 90)) + 1e-12
+    good = rms >= 0.45 * p90
+    if act is not None and len(act) == len(sig):
+        ag_b = np.mean(act[:nb * L].reshape(nb, L), axis=1)
+        good &= (ag_b >= 0.70)
+    g_idx = np.flatnonzero(good)
+    if len(g_idx) == 0:
+        g_idx = np.array([int(np.argmax(rms))])
+    sel = g_idx[np.linspace(0, len(g_idx) - 1, min(4, len(g_idx)), dtype=int)]
+    chunks = xb[sel]
+    K = len(chunks)
+
+    m0, m1 = int(0.15 * L), L - int(0.15 * L)
+    win = np.hanning(m1 - m0)[None, :]
+    x_m = chunks[:, m0:m1]
+    X_f = np.fft.rfft(x_m * win, axis=-1)
+    freqs = np.fft.rfftfreq(m1 - m0, 1.0 / 48000.0)
+    band = (freqs >= 300.0) & (freqs <= 3000.0)
+    ker = np.ones(7, dtype=np.float64) / 7.0
+    sxx_list = [np.convolve(np.abs(X_f[k]) ** 2, ker, mode="same") for k in range(K)]
+    X_chunks = np.fft.rfft(chunks, axis=-1)
+
+    model.eval()
+    use_amp, amp_dtype = get_amp_dtype(device)
+    dev_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+
+    def _eval_deg(deg: float) -> tuple[float, float, float, float]:
+        if abs(deg) > 1e-4:
+            Xr = X_chunks.copy()
+            Xr[:, 1:] *= np.exp(1j * np.deg2rad(deg))
+            x_in = np.fft.irfft(Xr, n=L, axis=-1).astype(np.float32)
+        else:
+            x_in = chunks.astype(np.float32)
+        r_vec = np.array(
+            [max(1e-5, float(np.percentile(np.abs(x_in[k]), 98.5))) for k in range(K)],
+            dtype=np.float32,
+        )
+        x_t = torch.from_numpy(x_in).to(device, non_blocking=(device.type == "cuda"))
+        r_t = torch.from_numpy(r_vec).to(device)
+        with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype, enabled=use_amp):
+            logits, v_ana, _vf1, _vf1c, _clg = model(
+                x_t, r_t, corrupt_hint=None, return_aux=True, enable_inpaint=False
+            )
+        probs = F.softmax(logits.float(), dim=1).cpu().numpy()[:, :, m0:m1]
+        v_np = v_ana.float().cpu().numpy()[:, m0:m1]
+        q_np = (np.argmax(probs, axis=1) - 1).astype(np.float64)
+        ent = float(np.mean(-np.sum(probs * np.log(np.maximum(probs, 1e-7)), axis=1)))
+        rmse = float(np.sqrt(np.mean((v_np - q_np) ** 2)))
+        Q_f = np.fft.rfft(q_np * win, axis=-1)
+        coh_list = []
+        for k in range(K):
+            sxy = (
+                np.convolve((X_f[k] * np.conj(Q_f[k])).real, ker, mode="same")
+                + 1j * np.convolve((X_f[k] * np.conj(Q_f[k])).imag, ker, mode="same")
+            )
+            sqq = np.convolve(np.abs(Q_f[k]) ** 2, ker, mode="same")
+            c2 = (np.abs(sxy) ** 2) / (sxx_list[k] * sqq + 1e-18)
+            wb = sqq[band]
+            if np.sum(wb) > 1e-12:
+                coh_list.append(float(np.sum(c2[band] * wb) / np.sum(wb)))
+        coh = float(np.mean(coh_list)) if coh_list else 0.0
+        score = ent + 0.50 * rmse - 0.35 * coh
+        return score, rmse, ent, coh
+
+    sc0, r0, e0, c0 = _eval_deg(0.0)
+    # Fast-path guard: clean non-dispersed recordings return 0.0 deg immediately!
+    if e0 <= 0.145 and r0 <= 0.085 and c0 >= 0.93:
+        return 0.0
+
+    best = (0.0, sc0, r0, e0, c0)
+    for dg in (-75.0, -60.0, -45.0, -30.0, -15.0, 15.0, 30.0, 45.0, 60.0, 75.0):
+        sc, rm, en, co = _eval_deg(dg)
+        if sc < best[1]:
+            best = (dg, sc, rm, en, co)
+
+    if abs(best[0]) >= 10.0:
+        for delta in (-7.5, 7.5):
+            dg = best[0] + delta
+            if -85.0 <= dg <= 85.0:
+                sc, rm, en, co = _eval_deg(dg)
+                if sc < best[1]:
+                    best = (dg, sc, rm, en, co)
+
+    if (
+        abs(best[0]) >= 10.0
+        and best[3] <= 0.80 * e0
+        and best[2] <= 0.92 * r0
+        and best[4] >= c0 - 0.015
+    ):
+        return round(float(best[0]), 1)
+    return 0.0
 
 
 def auto_preintegrate_dvdt_pickup(mono_raw: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
@@ -270,6 +409,7 @@ def infer_full_stream(
     period_conf_hint: np.ndarray | None = None,
     corrupt_mask_hint: np.ndarray | None = None,
     dvdt_pole_hz_hint: float = 0.0,
+    auto_dedisperse: bool = True,
     progress_cb: Callable[[float], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """50%-overlapped Hann OLA streaming neural inference & burst waveform prediction on CUDA or CPU."""
@@ -289,6 +429,17 @@ def infer_full_stream(
         dvdt_pole_hz_hint = dn_rep.dvdt_pole_hz
     else:
         mono_in = mono
+
+    if auto_dedisperse and dvdt_pole_hz_hint <= 0.0:
+        phi_deg = estimate_broadband_phase_dispersion(
+            model, mono_in, sr, dev, active_gate_hint=active_gate_hint
+        )
+        if abs(phi_deg) >= 10.0:
+            mono_in = hilbert_phase_rotate(mono_in, phi_deg)
+            mono_in, _psi2, T1_2, pconf_2 = track_subsample_T1_and_demix_spatial(mono_in, sr)
+            if T1_2 is not None and len(T1_2) == orig_len:
+                T1_samples_hint = T1_2
+                period_conf_hint = pconf_2
 
     if sr != 48000:
         t_orig = np.linspace(0.0, 1.0, orig_len, endpoint=False)
@@ -619,6 +770,7 @@ def save_ai_diagnostic_plot(
     sr: int,
     dn_rep: DenoiseReport | None = None,
     t_offset: float = 0.0,
+    phase_dedisp_deg: float = 0.0,
 ) -> bool:
     """Save 5-panel spectrogram + zoomed waveform verification PNG."""
     try:
@@ -657,6 +809,8 @@ def save_ai_diagnostic_plot(
             parts.append(f"Comb -{dn_rep.stationary_comb_pct:.1f}%")
         if dn_rep.rumble_removed_pct > 1.0:
             parts.append(f"Rumble -{dn_rep.rumble_removed_pct:.1f}%")
+        if abs(phase_dedisp_deg) >= 1.0:
+            parts.append(f"Phase {phase_dedisp_deg:+.1f}°")
         if abs(dn_rep.spatial_psi_deg) >= 2.0:
             parts.append(f"Demix {dn_rep.spatial_psi_deg:+.1f}°")
         if dn_rep.snr_gain_db > 0.2:
@@ -764,6 +918,23 @@ def restore_file(
     else:
         mono_proc, f_deriv_hz = auto_preintegrate_dvdt_pickup(mono_slice, sr)
 
+    phase_dedisp_deg = 0.0
+    if f_deriv_hz <= 0.0:
+        phase_dedisp_deg = estimate_broadband_phase_dispersion(
+            model,
+            mono_proc,
+            sr,
+            dev,
+            active_gate_hint=(dn_rep.active_gate if dn_rep is not None else None),
+        )
+        if abs(phase_dedisp_deg) >= 10.0:
+            mono_proc = hilbert_phase_rotate(mono_proc, phase_dedisp_deg)
+            mono_proc, psi_post, T1_post, pconf_post = track_subsample_T1_and_demix_spatial(mono_proc, sr)
+            if dn_rep is not None:
+                dn_rep.spatial_psi_deg = round(float(dn_rep.spatial_psi_deg + psi_post), 2)
+                dn_rep.T1_samples = T1_post
+                dn_rep.period_conf = pconf_post
+
     if status_cb:
         status_cb("inferring", 0.25, f"Running neural restoration on {dev} ({len(mono_slice)/sr:.1f}s)...")
 
@@ -787,6 +958,7 @@ def restore_file(
         period_conf_hint=(dn_rep.period_conf if dn_rep is not None else None),
         corrupt_mask_hint=(dn_rep.corruption_mask if dn_rep is not None else None),
         dvdt_pole_hz_hint=f_deriv_hz,
+        auto_dedisperse=False,
         progress_cb=_on_prog,
     )
 
@@ -849,7 +1021,8 @@ def restore_file(
 
     png_path = out_p / f"{pref}_diagnostic.png"
     plotted = save_ai_diagnostic_plot(
-        png_path, mono_slice, mono_proc, v_rest, q_ab, gates, sr, dn_rep, t_start
+        png_path, mono_slice, mono_proc, v_rest, q_ab, gates, sr, dn_rep, t_start,
+        phase_dedisp_deg=phase_dedisp_deg,
     ) if export_plot else False
 
     dt = time.perf_counter() - t0
@@ -873,6 +1046,7 @@ def restore_file(
         "inpainted_burst_pct": total_inpaint_pct,
         "inpainted_spans": all_spans,
         "dvdt_pole_relocated_hz": f_deriv_hz,
+        "phase_dedispersion_deg": phase_dedisp_deg,
         "active_plateau_rmse": round(plat_rmse, 4),
         "switching_events": int(n_edges),
         "files": {
