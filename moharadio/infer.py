@@ -1,0 +1,641 @@
+#!/usr/bin/env python3
+"""CUDA & CPU Accelerated Streaming Inference Pipeline for `EMRestoreNet` V3."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import pathlib
+import sys
+import time
+from typing import Callable
+
+import numpy as np
+from scipy import ndimage
+import torch
+import torch.nn.functional as F
+
+from .audio_io import REPO_ROOT, load_audio, write_wav_int16
+from .device_utils import get_amp_dtype, resolve_device
+from .gate_reconstruct import export_pulse_csv, reconstruct_3phase_gates, track_instantaneous_f1
+from .model import EMRestoreNet
+from .spectral_denoise import DenoiseReport, denoise_em_recording
+
+
+def auto_preintegrate_dvdt_pickup(mono: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
+    """Detect high-pass dV/dt capacitive/derivative pickup (f_HP > 1.2 kHz) & relocate pole to 200 Hz."""
+    N = len(mono)
+    if N < sr:
+        return mono, 0.0
+    X = np.fft.rfft(mono.astype(np.float64))
+    freqs = np.fft.rfftfreq(N, 1.0 / sr)
+    mag = np.abs(X)
+    rms_vlo = float(np.sqrt(np.mean(mag[(freqs >= 40.0) & (freqs <= 250.0)] ** 2))) + 1e-12
+    rms_lo = float(np.sqrt(np.mean(mag[(freqs >= 300.0) & (freqs <= 850.0)] ** 2))) + 1e-12
+    rms_hi = float(np.sqrt(np.mean(mag[(freqs >= 1000.0) & (freqs <= 3200.0)] ** 2))) + 1e-12
+    if not ((rms_hi / rms_vlo > 0.65) and (rms_hi / rms_lo > 0.88)):
+        return mono, 0.0
+
+    f_deriv = float(np.clip(2200.0 + 3000.0 * (rms_hi / rms_lo - 0.88), 2200.0, 3400.0))
+    f_s = np.maximum(freqs, 0.5)
+    G_reloc = ((f_deriv + 1j * f_s) / (200.0 + 1j * f_s)) * ((freqs / np.sqrt(freqs ** 2 + 25.0 ** 2)) ** 2)
+    G_reloc[0] = 0.0
+    y_out = np.fft.irfft(X * G_reloc, n=N)
+    return y_out, round(f_deriv, 1)
+
+
+def posterior_viterbi_3level(
+    log_probs: np.ndarray,
+    v_f1_hat: np.ndarray | None = None,
+    switch_penalty: float = 0.42,
+    sr: int = 48000,
+) -> np.ndarray:
+    """Chunk-batched 3-state Viterbi over neural log-posteriors (N, 3) -> q_ab in {-1, 0, +1}."""
+    total = len(log_probs)
+    if total == 0:
+        return np.zeros(0, dtype=np.int8)
+
+    probs = np.exp(log_probs - np.max(log_probs, axis=1, keepdims=True))
+    probs /= np.sum(probs, axis=1, keepdims=True)
+
+    if v_f1_hat is not None and len(v_f1_hat) == total:
+        w_pos = np.clip((v_f1_hat - 0.22) / 0.22, 0.0, 0.995)
+        w_neg = np.clip((-v_f1_hat - 0.22) / 0.22, 0.0, 0.995)
+        fold_neg = w_pos * probs[:, 0]
+        probs[:, 1] += fold_neg
+        probs[:, 0] -= fold_neg
+        fold_pos = w_neg * probs[:, 2]
+        probs[:, 1] += fold_pos
+        probs[:, 2] -= fold_pos
+
+    emit_full = -np.log(np.maximum(probs, 1e-8))
+    if v_f1_hat is not None and len(v_f1_hat) == total:
+        emit_full[v_f1_hat > 0.35, 0] += 8.0
+        emit_full[v_f1_hat < -0.35, 2] += 8.0
+
+    core_len = max(1024, int(0.25 * sr))
+    guard = 64
+    starts = list(range(0, total, core_len))
+    B = len(starts)
+    win_len = core_len + 2 * guard
+
+    emit_bat = np.zeros((B, win_len, 3), dtype=np.float64)
+    for b, s0 in enumerate(starts):
+        idx_lo = s0 - guard
+        sa = max(0, idx_lo)
+        sb = min(total, idx_lo + win_len)
+        da = sa - idx_lo
+        db = da + (sb - sa)
+        emit_bat[b, da:db, :] = emit_full[sa:sb, :]
+
+    lam = float(switch_penalty)
+    trans = np.array([
+        [0.0, lam, 2.8 * lam],
+        [lam, 0.0, lam],
+        [2.8 * lam, lam, 0.0],
+    ], dtype=np.float64)
+
+    dp = np.zeros((B, 3), dtype=np.float64)
+    ptr = np.zeros((win_len, B, 3), dtype=np.uint8)
+    b_idx = np.arange(B)[:, None]
+    s_idx = np.arange(3)[None, :]
+
+    for t in range(win_len):
+        cand = dp[:, :, None] + trans[None, :, :] + emit_bat[:, t, None, :]
+        best_prev = np.argmin(cand, axis=1).astype(np.uint8)
+        ptr[t] = best_prev
+        dp = cand[b_idx, best_prev, s_idx]
+
+    q_bat = np.zeros((B, win_len), dtype=np.int8)
+    st = np.argmin(dp, axis=1)
+    for t in range(win_len - 1, -1, -1):
+        q_bat[:, t] = st - 1
+        st = ptr[t, np.arange(B), st]
+
+    q_out = np.zeros(total, dtype=np.int8)
+    for b, s0 in enumerate(starts):
+        e0 = min(total, s0 + core_len)
+        q_out[s0:e0] = q_bat[b, guard:guard + (e0 - s0)]
+
+    for _ in range(2):
+        if len(q_out) >= 3:
+            b1 = np.flatnonzero((q_out[1:-1] != q_out[:-2]) & (q_out[:-2] == q_out[2:])) + 1
+            if len(b1) == 0:
+                break
+            q_out[b1] = q_out[b1 - 1]
+    return q_out
+
+
+def suppress_phase_c_echo_crosstalk(
+    mono_orig: np.ndarray,
+    v_rest: np.ndarray,
+    p_rest: np.ndarray,
+    f1_rest: np.ndarray,
+    T1_orig: np.ndarray | None,
+    sr: int,
+    switch_penalty: float,
+) -> tuple[np.ndarray, np.ndarray, int]:
+    """Eliminate 3rd-phase (Phase-C, +-120 deg) crosstalk spikes on wide clamped plateaus."""
+    N = len(v_rest)
+    log_p0 = np.log(np.maximum(p_rest, 1e-7))
+    q_init = posterior_viterbi_3level(log_p0, v_f1_hat=f1_rest, switch_penalty=switch_penalty, sr=sr)
+    if T1_orig is None or len(T1_orig) != N or N < int(0.4 * sr):
+        return v_rest, q_init, 0
+
+    edges = np.abs(np.diff(q_init, prepend=q_init[0])) > 0
+    rad_e = max(4, int(round(0.00014 * sr)))
+    edge_zone = ndimage.maximum_filter1d(edges.astype(np.uint8), size=2 * rad_e + 1) > 0
+
+    dx = np.abs(np.diff(mono_orig.astype(np.float64), prepend=mono_orig[0]))
+    d_env = ndimage.maximum_filter1d(dx, size=2 * rad_e + 1)
+
+    idx = np.arange(N, dtype=np.int64)
+    tau = np.round(T1_orig / 3.0).astype(np.int64)
+    valid = (T1_orig >= 24.0) & (idx - tau >= 0) & (idx + tau < N)
+    if not np.any(valid):
+        return v_rest, q_init, 0
+
+    im = np.clip(idx - tau, 0, N - 1)
+    ip = np.clip(idx + tau, 0, N - 1)
+
+    echo_120 = valid & edge_zone[im] & edge_zone[ip]
+    prim_amp = 0.5 * (d_env[im] + d_env[ip])
+    attenuated = d_env < (0.64 * prim_amp)
+    in_peak_zone = np.abs(f1_rest) > 0.52
+
+    xtalk_core = echo_120 & attenuated & in_peak_zone
+    if not np.any(xtalk_core):
+        return v_rest, q_init, 0
+
+    dil_w = max(5, int(round(0.00030 * sr)))
+    xtalk_mask = ndimage.maximum_filter1d(xtalk_core.astype(np.uint8), size=2 * dil_w + 1) > 0
+    xtalk_mask &= in_peak_zone
+
+    p_clean = p_rest.copy()
+    pos_x = xtalk_mask & (f1_rest > 0)
+    neg_x = xtalk_mask & (f1_rest < 0)
+    if np.any(pos_x):
+        p_clean[pos_x, 2] += 0.92 * p_clean[pos_x, 1]
+        p_clean[pos_x, 1] *= 0.08
+    if np.any(neg_x):
+        p_clean[neg_x, 0] += 0.92 * p_clean[neg_x, 1]
+        p_clean[neg_x, 1] *= 0.08
+
+    q_clean = posterior_viterbi_3level(
+        np.log(np.maximum(p_clean, 1e-7)), v_f1_hat=f1_rest, switch_penalty=switch_penalty, sr=sr
+    )
+
+    v_clean = v_rest.copy()
+    q_edges = np.abs(np.diff(q_clean, prepend=q_clean[0])) > 0
+    safe_plat = (ndimage.maximum_filter1d(q_edges.astype(np.uint8), size=9) == 0) & (np.abs(q_clean) == 1)
+    b_idx = np.flatnonzero(xtalk_mask & safe_plat)
+    n_bridged = 0
+    if len(b_idx) > 0:
+        splits = np.where(np.diff(b_idx) > 1)[0] + 1
+        max_span = max(32, int(round(0.0035 * sr)))
+        for run in np.split(b_idx, splits):
+            i0, i1 = int(run[0]), int(run[-1]) + 1
+            if (i1 - i0) > max_span:
+                continue
+            m_lo, m_hi = max(0, i0 - 4), min(N, i1 + 4)
+            if np.min(q_clean[m_lo:m_hi]) != np.max(q_clean[m_lo:m_hi]):
+                continue
+            v_l = float(np.median(v_clean[max(0, i0 - 6):max(1, i0)])) if i0 > 0 else float(q_clean[i0])
+            v_r = float(np.median(v_clean[min(N - 1, i1):min(N, i1 + 6)])) if i1 < N else v_l
+            v_clean[i0:i1] = np.linspace(v_l, v_r, i1 - i0)
+            n_bridged += 1
+
+    return v_clean, q_clean, n_bridged
+
+
+def load_trained_model(
+    ckpt_path: pathlib.Path | str,
+    device: torch.device | str = "auto",
+    num_threads: int = 8,
+) -> tuple[EMRestoreNet, dict, torch.device]:
+    dev = resolve_device(device, cpu_threads=num_threads) if isinstance(device, str) else device
+    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    base_ch = int(ckpt.get("base_ch", 28))
+    model = EMRestoreNet(base_ch=base_ch)
+    model.load_state_dict(ckpt["model_state"])
+    model.to(dev)
+    model.eval()
+    return model, ckpt, dev
+
+
+@torch.no_grad()
+def infer_full_stream(
+    model: EMRestoreNet,
+    mono: np.ndarray,
+    sr: int,
+    device: torch.device | None = None,
+    chunk_sec: float = 1.28,
+    batch_size: int | None = None,
+    switch_penalty: float = 0.42,
+    pre_denoise: bool = True,
+    active_gate_hint: np.ndarray | None = None,
+    T1_samples_hint: np.ndarray | None = None,
+    progress_cb: Callable[[float], None] | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """50%-overlapped Hann OLA streaming neural inference on CUDA (with AMP) or CPU."""
+    model.eval()
+    dev = device if device is not None else next(model.parameters()).device
+    use_amp, amp_dtype = get_amp_dtype(dev)
+    if batch_size is None:
+        batch_size = 48 if dev.type == "cuda" else 12
+
+    orig_len = len(mono)
+    if pre_denoise and active_gate_hint is None:
+        mono_in, dn_rep = denoise_em_recording(mono, sr)
+        active_gate_hint = dn_rep.active_gate
+        T1_samples_hint = dn_rep.T1_samples
+    else:
+        mono_in = mono
+
+    if sr != 48000:
+        t_orig = np.linspace(0.0, 1.0, orig_len, endpoint=False)
+        n_48k = int(round(orig_len * 48000.0 / sr))
+        t_48k = np.linspace(0.0, 1.0, n_48k, endpoint=False)
+        sig = np.interp(t_48k, t_orig, mono_in).astype(np.float32)
+        act_48k = np.interp(t_48k, t_orig, active_gate_hint) if active_gate_hint is not None else None
+    else:
+        sig = mono_in.astype(np.float32)
+        act_48k = active_gate_hint
+
+    total = len(sig)
+    if act_48k is not None and np.any(act_48k > 0.40):
+        ref_val = float(np.percentile(np.abs(sig[act_48k > 0.40]), 98.5))
+    else:
+        ref_val = float(np.percentile(np.abs(sig), 98.5))
+    if ref_val < 1e-6:
+        return np.zeros(orig_len), np.zeros(orig_len, dtype=np.int8), np.zeros((orig_len, 3))
+
+    clen = ((int(round(chunk_sec * 48000)) + 127) // 128) * 128
+    hop = clen // 2
+    win = np.hanning(clen)
+
+    padded = np.pad(sig, (hop, clen), mode="reflect")
+    starts = [i0 for i0 in range(0, total + hop, hop) if i0 + clen <= len(padded)]
+
+    v_acc = np.zeros(len(padded), dtype=np.float64)
+    f_acc = np.zeros(len(padded), dtype=np.float64)
+    p_acc = np.zeros((len(padded), 3), dtype=np.float64)
+    w_acc = np.zeros(len(padded), dtype=np.float64)
+
+    dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+    for b0 in range(0, len(starts), batch_size):
+        sub = starts[b0:b0 + batch_size]
+        x_np = np.stack([padded[i0:i0 + clen] for i0 in sub], axis=0)
+        x_bat = torch.from_numpy(x_np).to(dev, non_blocking=(dev.type == "cuda"))
+        r_bat = torch.full((len(sub),), ref_val, dtype=torch.float32, device=dev)
+
+        with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype, enabled=use_amp):
+            logits, v_ana, v_f1 = model(x_bat, r_bat)
+
+        probs = F.softmax(logits.float(), dim=1).cpu().numpy()
+        v_np = v_ana.float().cpu().numpy()
+        vf_np = v_f1.float().cpu().numpy()
+
+        for k, i0 in enumerate(sub):
+            v_acc[i0:i0 + clen] += v_np[k] * win
+            f_acc[i0:i0 + clen] += vf_np[k] * win
+            p_acc[i0:i0 + clen, :] += probs[k].T * win[:, None]
+            w_acc[i0:i0 + clen] += win
+
+        if progress_cb is not None:
+            progress_cb(min(1.0, (b0 + len(sub)) / max(1, len(starts))))
+
+    sl = slice(hop, hop + total)
+    denom = np.maximum(w_acc[sl], 1e-8)
+    v_rest = v_acc[sl] / denom
+    f1_rest = f_acc[sl] / denom
+    p_rest = np.clip(p_acc[sl] / denom[:, None], 1e-7, 1.0)
+    p_rest /= np.sum(p_rest, axis=1, keepdims=True)
+
+    if sr != 48000:
+        t_48k = np.linspace(0.0, 1.0, total, endpoint=False)
+        t_orig = np.linspace(0.0, 1.0, orig_len, endpoint=False)
+        v_rest = np.interp(t_orig, t_48k, v_rest)
+        f1_rest = np.interp(t_orig, t_48k, f1_rest)
+        p_orig = np.zeros((orig_len, 3), dtype=np.float64)
+        for c in range(3):
+            p_orig[:, c] = np.interp(t_orig, t_48k, p_rest[:, c])
+        p_rest = p_orig / np.maximum(np.sum(p_orig, axis=1, keepdims=True), 1e-8)
+
+    if active_gate_hint is not None and len(active_gate_hint) == orig_len:
+        deep_idle = active_gate_hint < 0.03
+        if np.any(deep_idle):
+            p_rest[deep_idle, 0] *= 0.05
+            p_rest[deep_idle, 2] *= 0.05
+            p_rest[deep_idle, 1] = 1.0 - (p_rest[deep_idle, 0] + p_rest[deep_idle, 2])
+            v_rest[deep_idle] *= 0.05
+
+    v_rest, q_ab, _ = suppress_phase_c_echo_crosstalk(
+        mono_in, v_rest, p_rest, f1_rest, T1_samples_hint, sr, switch_penalty
+    )
+
+    if len(v_rest) >= 2048:
+        k_lp = max(31, int(round(0.0035 * sr))) | 1
+        err_base = v_rest - q_ab.astype(np.float64)
+        base_drift = np.convolve(err_base, np.hanning(k_lp) / np.sum(np.hanning(k_lp)), mode="same")
+        act_env = np.convolve((np.abs(q_ab) > 0).astype(np.float64), np.ones(k_lp) / k_lp, mode="same")
+        v_rest = v_rest - np.clip(act_env * 2.5, 0.0, 0.88) * base_drift
+
+    return v_rest, q_ab, p_rest
+
+
+def save_ai_diagnostic_plot(
+    png_path: pathlib.Path,
+    raw_mono: np.ndarray,
+    clean_mono: np.ndarray,
+    v_rest: np.ndarray,
+    q_ab: np.ndarray,
+    gates: np.ndarray,
+    sr: int,
+    dn_rep: DenoiseReport | None = None,
+    t_offset: float = 0.0,
+) -> bool:
+    """Save 5-panel spectrogram + zoomed waveform verification PNG."""
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError:
+        return False
+
+    matplotlib.rcParams["font.sans-serif"] = ["Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "DejaVu Sans"]
+    matplotlib.rcParams["axes.unicode_minus"] = False
+
+    k_act = max(64, int(0.05 * sr))
+    act_idx = np.flatnonzero(np.convolve(np.abs(q_ab), np.ones(k_act) / k_act, mode="same") > 0.05)
+    if len(act_idx) < sr // 10:
+        act_idx = np.arange(len(raw_mono))
+    q_centers = [int(act_idx[int(p * (len(act_idx) - 1))]) for p in (0.14, 0.48, 0.80)]
+
+    fig = plt.figure(figsize=(14.4, 12.4), dpi=140)
+    gs = fig.add_gridspec(5, 1, height_ratios=[1.35, 1.0, 1.0, 1.0, 1.05])
+
+    ax0 = fig.add_subplot(gs[0, 0])
+    spec_sig = clean_mono / (np.percentile(np.abs(clean_mono), 99.2) + 1e-9)
+    ax0.specgram(spec_sig, NFFT=4096, Fs=sr, noverlap=3072, cmap="magma", vmin=-95, vmax=-12)
+    ax0.set_ylim(0, 4200)
+    ax0.set_ylabel("Freq (Hz)")
+    note = ""
+    if dn_rep is not None:
+        parts = []
+        if dn_rep.declicked_pct > 0.01:
+            parts.append(f"De-click {dn_rep.declicked_pct:.2f}%")
+        if dn_rep.stationary_comb_pct > 0.1:
+            parts.append(f"Comb -{dn_rep.stationary_comb_pct:.1f}%")
+        if dn_rep.rumble_removed_pct > 1.0:
+            parts.append(f"Rumble -{dn_rep.rumble_removed_pct:.1f}%")
+        if abs(dn_rep.spatial_psi_deg) >= 2.0:
+            parts.append(f"Demix {dn_rep.spatial_psi_deg:+.1f}°")
+        if dn_rep.snr_gain_db > 0.2:
+            parts.append(f"Wiener +{dn_rep.snr_gain_db:.1f}dB")
+        if parts:
+            note = " (" + " | ".join(parts) + ")"
+    ax0.set_title(f"Slanted-Ridge Denoised EM Spectrogram{note}", fontsize=10.5, fontweight="bold")
+
+    for idx_p, c_samp in enumerate(q_centers):
+        ax = fig.add_subplot(gs[idx_p + 1, 0])
+        win_s = 0.036
+        i0 = max(0, min(len(raw_mono) - int(win_s * sr), c_samp - int(0.5 * win_s * sr)))
+        i1 = min(len(raw_mono), i0 + int(win_s * sr))
+        tm = np.arange(i1 - i0) / sr * 1000.0
+        cn = clean_mono[i0:i1] / (np.percentile(np.abs(clean_mono[i0:i1]), 97) + 1e-9)
+        ax.plot(tm, cn, color="#9aa0a6", lw=0.95, alpha=0.72, label="Denoised Input")
+        ax.plot(tm, v_rest[i0:i1], color="#1a73e8", lw=1.25, label="AI V3 Analog Line")
+        ax.step(tm, q_ab[i0:i1], where="mid", color="#d93025", lw=1.35, alpha=0.92, label="AI V3 Digital V_ab")
+        ax.axhline(0, color="#dadce0", lw=0.6)
+        ax.set_ylim(-1.45, 1.45)
+        duty = float(np.mean(np.abs(q_ab[i0:i1]) > 0) * 100.0)
+        ax.set_title(f"Window {idx_p + 1}: t = {t_offset + i0 / sr:.2f} s | Duty = {duty:.1f}%", fontsize=10.2, fontweight="bold")
+        ax.legend(loc="upper right", ncol=3, fontsize=8.5)
+        ax.grid(True, alpha=0.25)
+
+    ax4 = fig.add_subplot(gs[4, 0])
+    c_mid = q_centers[1]
+    win_s = 0.036
+    i0 = max(0, min(len(raw_mono) - int(win_s * sr), c_mid - int(0.5 * win_s * sr)))
+    i1 = min(len(raw_mono), i0 + int(win_s * sr))
+    tm = np.arange(i1 - i0) / sr * 1000.0
+    for ph, (col, lbl) in enumerate(zip(("#d93025", "#188038", "#1a73e8"), ("S_a (U)", "S_b (V)", "S_c (W)"))):
+        off = (2 - ph) * 1.35
+        ax4.step(tm, gates[i0:i1, ph] * 0.92 + off, where="mid", color=col, lw=1.3, label=lbl)
+        ax4.axhline(off, color="#e8eaed", lw=0.6)
+    ax4.set_yticks([0.45, 1.80, 3.15])
+    ax4.set_yticklabels(["S_c", "S_b", "S_a"])
+    ax4.set_ylim(-0.25, 3.95)
+    ax4.set_xlabel("Window Time (ms)")
+    ax4.set_title(f"Reconstructed 3-Phase Bridge Gates (t = {t_offset + i0 / sr:.2f} s, S_a - S_b == V_ab)", fontsize=10.2, fontweight="bold")
+    ax4.legend(loc="upper right", ncol=3, fontsize=8.5)
+    ax4.grid(True, alpha=0.25)
+
+    plt.tight_layout()
+    png_path.parent.mkdir(parents=True, exist_ok=True)
+    plt.savefig(str(png_path))
+    plt.close(fig)
+    return True
+
+
+def restore_file(
+    input_path: pathlib.Path | str,
+    out_dir: pathlib.Path | str,
+    prefix: str | None = None,
+    ckpt_path: pathlib.Path | str | None = None,
+    device: str = "auto",
+    channel: str = "mix",
+    t_start: float = 0.0,
+    t_end: float | None = None,
+    polarity: int = 1,
+    switch_penalty: float = 0.42,
+    pre_denoise: bool = True,
+    comb_notch: bool = True,
+    export_csv: bool = True,
+    export_3phase: bool = True,
+    export_plot: bool = True,
+    threads: int = 8,
+    status_cb: Callable[[str, float, str], None] | None = None,
+) -> dict:
+    """High-level restoration API shared by CLI and WebUI."""
+    in_path = pathlib.Path(input_path).resolve()
+    out_p = pathlib.Path(out_dir).resolve()
+    out_p.mkdir(parents=True, exist_ok=True)
+    ckpt_p = pathlib.Path(ckpt_path) if ckpt_path else (REPO_ROOT / "checkpoints" / "em_restore_net.pt")
+    pref = prefix or f"{in_path.stem}_ai"
+
+    t0 = time.perf_counter()
+    if status_cb:
+        status_cb("loading", 0.05, f"Loading '{in_path.name}' & model on {device}...")
+
+    mono_slice, _, sr = load_audio(in_path, channel, t_start, t_end)
+    mono_slice = mono_slice * float(polarity)
+    model, ckpt_meta, dev = load_trained_model(ckpt_p, device=device, num_threads=threads)
+
+    dn_rep: DenoiseReport | None = None
+    if pre_denoise:
+        if status_cb:
+            status_cb("denoising", 0.14, "Running slanted-ridge time-frequency denoising & spatial demixing...")
+        mono_clean, dn_rep = denoise_em_recording(mono_slice, sr, remove_stationary=comb_notch)
+    else:
+        mono_clean = mono_slice
+
+    mono_proc, f_deriv_hz = auto_preintegrate_dvdt_pickup(mono_clean, sr)
+
+    if status_cb:
+        status_cb("inferring", 0.25, f"Running neural restoration on {dev} ({len(mono_slice)/sr:.1f}s)...")
+
+    def _on_prog(p: float) -> None:
+        if status_cb:
+            status_cb("inferring", 0.25 + 0.55 * p, f"Neural inference {int(p * 100)}% ({dev})...")
+
+    v_rest, q_ab, _ = infer_full_stream(
+        model,
+        mono_proc,
+        sr,
+        device=dev,
+        switch_penalty=switch_penalty,
+        pre_denoise=False,
+        active_gate_hint=(dn_rep.active_gate if dn_rep is not None else None),
+        T1_samples_hint=(dn_rep.T1_samples if dn_rep is not None else None),
+        progress_cb=_on_prog,
+    )
+
+    if status_cb:
+        status_cb("exporting", 0.84, "Reconstructing 3-phase bridge gates & exporting WAV/CSV...")
+
+    f1_wav = track_instantaneous_f1(v_rest, sr)
+    f1_track = np.where(dn_rep.f1_track_hz > 2.0, dn_rep.f1_track_hz, f1_wav) if dn_rep is not None else f1_wav
+    gates = reconstruct_3phase_gates(q_ab, v_rest, f1_track, sr)
+
+    raw_wav = out_p / f"{pref}_raw_input.wav"
+    ana_wav = out_p / f"{pref}_analog_line.wav"
+    dig_wav = out_p / f"{pref}_digital_line.wav"
+    cmp_wav = out_p / f"{pref}_line_restored.wav"
+
+    raw_norm = mono_slice / (float(np.percentile(np.abs(mono_slice), 99.5)) + 1e-9) * 0.78
+    ana_sig = np.clip(v_rest * 0.72, -0.99, 0.99)
+    dig_sig = q_ab.astype(np.float64) * 0.72
+
+    write_wav_int16(raw_wav, np.clip(raw_norm, -0.99, 0.99), sr)
+    write_wav_int16(ana_wav, ana_sig, sr)
+    write_wav_int16(dig_wav, dig_sig, sr)
+    write_wav_int16(cmp_wav, np.column_stack([ana_sig, dig_sig]), sr)
+
+    gate_wav = out_p / f"{pref}_3phase_gates.wav"
+    if export_3phase:
+        write_wav_int16(gate_wav, np.column_stack([
+            gates[:, 0] * 0.80, gates[:, 1] * 0.80, gates[:, 2] * 0.80, q_ab * 0.80
+        ]), sr)
+
+    csv_path = out_p / f"{pref}_switching_edges.csv"
+    n_edges = export_pulse_csv(csv_path, q_ab, gates, f1_track, sr, t_start) if export_csv else 0
+
+    dv = np.abs(np.gradient(v_rest))
+    act_m = np.abs(q_ab) > 0
+    plat_rmse = (
+        float(np.sqrt(np.mean((v_rest[act_m & (dv < np.percentile(dv, 68))] - q_ab[act_m & (dv < np.percentile(dv, 68))]) ** 2)))
+        if np.any(act_m) else 0.0
+    )
+
+    png_path = out_p / f"{pref}_diagnostic.png"
+    plotted = save_ai_diagnostic_plot(
+        png_path, mono_slice, mono_proc, v_rest, q_ab, gates, sr, dn_rep, t_start
+    ) if export_plot else False
+
+    dt = time.perf_counter() - t0
+    dur_s = len(mono_slice) / sr
+    report = {
+        "prefix": pref,
+        "input_file": str(in_path),
+        "out_dir": str(out_p),
+        "device_used": str(dev),
+        "model_version": int(ckpt_meta.get("version", 3)),
+        "duration_s": round(dur_s, 3),
+        "sample_rate_hz": int(sr),
+        "elapsed_s": round(dt, 2),
+        "realtime_speedup": round(dur_s / max(dt, 1e-3), 2),
+        "declicked_arcing_pct": dn_rep.declicked_pct if dn_rep else 0.0,
+        "stationary_comb_removed_pct": dn_rep.stationary_comb_pct if dn_rep else 0.0,
+        "mechanical_rumble_removed_pct": dn_rep.rumble_removed_pct if dn_rep else 0.0,
+        "spatial_demix_psi_deg": dn_rep.spatial_psi_deg if dn_rep else 0.0,
+        "slanted_ridge_wiener_gain_db": dn_rep.snr_gain_db if dn_rep else 0.0,
+        "dvdt_pole_relocated_hz": f_deriv_hz,
+        "active_plateau_rmse": round(plat_rmse, 4),
+        "switching_events": int(n_edges),
+        "files": {
+            "raw_wav": raw_wav.name,
+            "analog_wav": ana_wav.name,
+            "digital_wav": dig_wav.name,
+            "stereo_wav": cmp_wav.name,
+            "gates_wav": gate_wav.name if export_3phase else None,
+            "edges_csv": csv_path.name if export_csv else None,
+            "diagnostic_png": png_path.name if plotted else None,
+        },
+    }
+    (out_p / f"{pref}_report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    if status_cb:
+        status_cb("done", 1.0, f"Completed in {dt:.2f}s ({report['realtime_speedup']}x real-time)!")
+    return report
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Restore degraded VVVF EM audio using EMRestoreNet V3 (CUDA / CPU).")
+    ap.add_argument("input", type=pathlib.Path, help="Input audio/video file")
+    ap.add_argument("-o", "--out-dir", type=pathlib.Path, default=None, help="Output directory")
+    ap.add_argument("--prefix", type=str, default=None, help="Output filename prefix")
+    ap.add_argument("--ckpt", type=pathlib.Path, default=REPO_ROOT / "checkpoints" / "em_restore_net.pt")
+    ap.add_argument("--device", type=str, default="auto", help="Device: auto | cuda | cuda:0 | cpu")
+    ap.add_argument("--channel", choices=("mix", "left", "right"), default="mix")
+    ap.add_argument("--t-start", type=float, default=0.0)
+    ap.add_argument("--t-end", type=float, default=None)
+    ap.add_argument("--polarity", type=int, choices=(1, -1), default=1)
+    ap.add_argument("--switch-penalty", type=float, default=0.42)
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--no-denoise", action="store_true")
+    ap.add_argument("--no-comb-notch", action="store_true")
+    ap.add_argument("--no-csv", action="store_true")
+    ap.add_argument("--no-3phase-wav", action="store_true")
+    ap.add_argument("--no-plot", action="store_true")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if not args.ckpt.exists():
+        print(f"[ERROR] Checkpoint not found: {args.ckpt}", file=sys.stderr)
+        return 1
+    pref = args.prefix or f"{args.input.stem}_ai"
+    out_dir = args.out_dir or (REPO_ROOT / "outputs" / f"out_{pref}")
+
+    def _cli_cb(_st: str, pct: float, msg: str) -> None:
+        if pct in (0.05, 0.14, 0.25, 0.84, 1.0):
+            print(f"[{int(pct*100):3d}%] {msg}", flush=True)
+
+    rep = restore_file(
+        input_path=args.input,
+        out_dir=out_dir,
+        prefix=pref,
+        ckpt_path=args.ckpt,
+        device=args.device,
+        channel=args.channel,
+        t_start=args.t_start,
+        t_end=args.t_end,
+        polarity=args.polarity,
+        switch_penalty=args.switch_penalty,
+        pre_denoise=(not args.no_denoise),
+        comb_notch=(not args.no_comb_notch),
+        export_csv=(not args.no_csv),
+        export_3phase=(not args.no_3phase_wav),
+        export_plot=(not args.no_plot),
+        threads=args.threads,
+        status_cb=_cli_cb,
+    )
+    print(f"  Active Plateau RMSE : {rep['active_plateau_rmse']:.4f} | Device: {rep['device_used']}")
+    print(f"  Output Directory    : {rep['out_dir']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

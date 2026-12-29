@@ -1,0 +1,941 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>MohaRadio Fix V3 · VVVF 电磁录音 AI 还原与数字示波器</title>
+<style>
+  :root {
+    --bg: #080c10;
+    --panel: #101720;
+    --panel-2: #151f2b;
+    --border: #223244;
+    --text: #e6edf5;
+    --muted: #8ca0b5;
+    --emerald: #2ee89e;
+    --cyan: #38bdf8;
+    --red: #fb7185;
+    --amber: #fbbf24;
+    --violet: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: "Segoe UI", "Microsoft YaHei", system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    background: linear-gradient(90deg, #0c141d, #132030);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 22px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand-dot {
+    width: 12px; height: 12px; border-radius: 50%;
+    background: var(--emerald);
+    box-shadow: 0 0 12px var(--emerald);
+  }
+  .brand h1 { margin: 0; font-size: 17px; font-weight: 700; letter-spacing: 0.3px; }
+  .brand span { font-size: 12px; color: var(--muted); }
+  .hw-badge {
+    font-size: 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    padding: 6px 12px;
+    border-radius: 999px;
+    color: var(--cyan);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .tabs { display: flex; gap: 8px; }
+  .tab-btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid var(--border);
+    padding: 7px 15px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.15s;
+  }
+  .tab-btn.active {
+    background: rgba(46, 232, 158, 0.14);
+    color: var(--emerald);
+    border-color: var(--emerald);
+  }
+  .layout {
+    display: grid;
+    grid-template-columns: 330px 1fr;
+    gap: 16px;
+    padding: 16px;
+    flex: 1;
+  }
+  @media (max-width: 1024px) {
+    .layout { grid-template-columns: 1fr; }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+  }
+  .card h2 {
+    margin: 0 0 12px 0;
+    font-size: 14px;
+    color: #cfe0f2;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .dropzone {
+    border: 1.5px dashed #35506e;
+    border-radius: 9px;
+    padding: 18px 12px;
+    text-align: center;
+    cursor: pointer;
+    background: rgba(21, 31, 43, 0.6);
+    transition: 0.15s;
+    margin-bottom: 12px;
+  }
+  .dropzone:hover, .dropzone.drag {
+    border-color: var(--emerald);
+    background: rgba(46, 232, 158, 0.07);
+  }
+  .field { margin-bottom: 10px; }
+  .field label {
+    display: block;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .field input, .field select {
+    width: 100%;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 7px 9px;
+    border-radius: 6px;
+    font-size: 13px;
+  }
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .checks {
+    display: flex; gap: 14px; flex-wrap: wrap;
+    margin: 10px 0; font-size: 12.5px; color: #c5d4e3;
+  }
+  .checks label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+  .btn-primary {
+    width: 100%;
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #04130d;
+    font-weight: 700;
+    border: none;
+    padding: 10px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-size: 13.5px;
+  }
+  .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+  .btn-danger {
+    background: rgba(251, 113, 133, 0.16);
+    color: var(--red);
+    border: 1px solid var(--red);
+    padding: 9px 14px;
+    border-radius: 7px;
+    cursor: pointer;
+    font-weight: 600;
+  }
+  .prog-wrap { margin-top: 10px; display: none; }
+  .prog-bar-bg {
+    height: 7px; background: var(--panel-2);
+    border-radius: 99px; overflow: hidden;
+  }
+  .prog-bar {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, var(--emerald), var(--cyan));
+    transition: width 0.2s;
+  }
+  .prog-txt { font-size: 11.5px; color: var(--muted); margin-top: 5px; }
+  .session-list {
+    max-height: 290px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .sess-item {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 8px 10px;
+    cursor: pointer;
+    font-size: 12px;
+    transition: 0.12s;
+  }
+  .sess-item:hover, .sess-item.active {
+    border-color: var(--cyan);
+    background: rgba(56, 189, 248, 0.09);
+  }
+  .sess-title { font-weight: 600; color: var(--text); margin-bottom: 3px; word-break: break-all; }
+  .sess-sub { color: var(--muted); font-size: 11px; }
+  .main-col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+  .metrics-bar {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px;
+  }
+  .metric-box {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 12px;
+  }
+  .metric-box .k { font-size: 11px; color: var(--muted); }
+  .metric-box .v { font-size: 16px; font-weight: 700; color: var(--emerald); margin-top: 2px; }
+  .audition-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    padding: 9px 12px;
+    border-radius: 8px;
+  }
+  .ab-btn {
+    background: #1b2838;
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 6px 11px;
+    border-radius: 6px;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .ab-btn.active {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: var(--cyan);
+    color: var(--cyan);
+    font-weight: 700;
+  }
+  audio { height: 34px; flex: 1; min-width: 220px; }
+  .scope-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+  }
+  .zoom-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .z-btn {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: #c8d7e6;
+    padding: 4px 9px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .z-btn:hover { border-color: var(--emerald); color: var(--emerald); }
+  canvas.scope {
+    width: 100%;
+    height: 370px;
+    background: #050806;
+    border: 1px solid #1b3b22;
+    border-radius: 8px;
+    cursor: grab;
+    display: block;
+  }
+  canvas.scope:active { cursor: grabbing; }
+  .dl-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .dl-link {
+    text-decoration: none;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--cyan);
+    padding: 6px 11px;
+    border-radius: 6px;
+    font-size: 12px;
+  }
+  .dl-link:hover { border-color: var(--cyan); }
+  .diag-img {
+    width: 100%;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    margin-top: 6px;
+  }
+  .hidden { display: none !important; }
+  table.log-tbl {
+    width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px;
+  }
+  table.log-tbl th, table.log-tbl td {
+    border-bottom: 1px solid var(--border);
+    padding: 6px 8px; text-align: right;
+  }
+  table.log-tbl th:first-child, table.log-tbl td:first-child { text-align: left; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="brand-dot"></div>
+    <div>
+      <h1>MohaRadio Fix V3</h1>
+      <span>牵引 VVVF 电磁录音连续斜线去噪 · 神经网络波形还原 · 远程 CUDA 工作站</span>
+    </div>
+  </div>
+  <div class="tabs">
+    <button class="tab-btn active" onclick="switchTab('restore', this)">示波器与录音修复</button>
+    <button class="tab-btn" onclick="switchTab('train', this)">远端 GPU / CPU 模型训练</button>
+  </div>
+  <div class="hw-badge" id="hwBadge">正在检测硬件环境...</div>
+</header>
+
+<!-- TAB 1: RESTORATION & OSCILLOSCOPE -->
+<div class="layout" id="tabRestore">
+  <div style="display:flex; flex-direction:column; gap:14px;">
+    <div class="card">
+      <h2>新建电磁录音修复</h2>
+      <div class="dropzone" id="dropzone" onclick="document.getElementById('fileInput').click()">
+        <div style="font-size:13.5px; font-weight:600; color:#d7e6f5;" id="fileLabel">点击或拖拽上传音频 / 视频</div>
+        <div style="font-size:11.5px; color:var(--muted); margin-top:4px;">支持 .wav / .m4a / .mp3 / .flac / .mp4</div>
+        <input type="file" id="fileInput" style="display:none" accept="audio/*,video/*,.wav,.m4a,.mp3,.flac,.mp4,.aac" />
+      </div>
+      <div class="field">
+        <label>或直接输入服务器本地音频路径（远端部署便捷读取）</label>
+        <input type="text" id="serverPath" placeholder="例如 /data/vvvf/03027.wav 或 D:\audio.wav" />
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label>推理设备</label>
+          <select id="selDevice">
+            <option value="auto">Auto (优先 CUDA N卡)</option>
+            <option value="cuda">NVIDIA CUDA GPU</option>
+            <option value="cpu">CPU 多线程</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>模型权重</label>
+          <select id="selCkpt"></select>
+        </div>
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label>探头极性</label>
+          <select id="selPol">
+            <option value="1">+1 (默认同相)</option>
+            <option value="-1">-1 (反相绕组)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Viterbi 跳变惩罚</label>
+          <input type="number" id="inpPen" value="0.42" step="0.05" min="0.05" max="2.0" />
+        </div>
+      </div>
+      <div class="row-2">
+        <div class="field">
+          <label>起始时间 t_start (s)</label>
+          <input type="number" id="inpT0" value="0" step="0.5" min="0" />
+        </div>
+        <div class="field">
+          <label>结束时间 t_end (空=全程)</label>
+          <input type="number" id="inpT1" placeholder="全程" step="0.5" min="0" />
+        </div>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" id="chkDenoise" checked /> 连续斜线预去噪 &amp; 空间偏角解混</label>
+        <label><input type="checkbox" id="chkComb" checked /> 滤除 SIV/工频定频横线</label>
+      </div>
+      <button class="btn-primary" id="btnRun" onclick="startRestore()">开始去噪与 AI 波形还原</button>
+      <div class="prog-wrap" id="progWrap">
+        <div class="prog-bar-bg"><div class="prog-bar" id="progBar"></div></div>
+        <div class="prog-txt" id="progTxt">准备中...</div>
+      </div>
+    </div>
+
+    <div class="card" style="flex:1;">
+      <h2>已修复会话列表 <button class="z-btn" onclick="refreshSystem()">刷新</button></h2>
+      <div class="session-list" id="sessionList"></div>
+    </div>
+  </div>
+
+  <div class="main-col">
+    <div class="metrics-bar" id="metricsBar">
+      <div class="metric-box"><div class="k">音频时长 / 采样率</div><div class="v" id="mDur">--</div></div>
+      <div class="metric-box"><div class="k">有源平台 RMSE</div><div class="v" id="mRmse">--</div></div>
+      <div class="metric-box"><div class="k">空间偏角解混 Δψ</div><div class="v" id="mPsi">--</div></div>
+      <div class="metric-box"><div class="k">低频轰鸣 / 电弧滤除</div><div class="v" id="mClean">--</div></div>
+      <div class="metric-box"><div class="k">开关跳变沿总数</div><div class="v" id="mEdges">--</div></div>
+    </div>
+
+    <div class="card">
+      <div class="audition-bar">
+        <span style="font-size:12.5px; font-weight:700; color:#cfe0f2;">同步无缝试听：</span>
+        <button class="ab-btn" id="ab_raw" onclick="switchAudioMode('raw')">1. 原始拾音</button>
+        <button class="ab-btn active" id="ab_analog" onclick="switchAudioMode('analog')">2. AI 去耦合模拟线电压</button>
+        <button class="ab-btn" id="ab_digital" onclick="switchAudioMode('digital')">3. AI 纯三电平开关量</button>
+        <button class="ab-btn" id="ab_stereo" onclick="switchAudioMode('stereo')">4. 双声道对照</button>
+        <audio id="audioPlayer" controls></audio>
+        <button class="z-btn" onclick="jumpScopeToAudio()">示波器跟随播放点</button>
+      </div>
+
+      <div class="scope-toolbar" style="margin-top:12px;">
+        <div style="font-size:12.5px; color:var(--muted);" id="scopeInfo">滚轮缩放时间轴（可放大至微秒级单脉冲），按住左键拖拽平移</div>
+        <div class="zoom-btns">
+          <label style="font-size:12px; display:flex; align-items:center; gap:4px; margin-right:6px;">
+            <input type="checkbox" id="chkShowRaw" checked onchange="drawScope()" /> 原始波
+          </label>
+          <label style="font-size:12px; display:flex; align-items:center; gap:4px; margin-right:6px;">
+            <input type="checkbox" id="chkShowAna" checked onchange="drawScope()" /> 模拟线电压
+          </label>
+          <label style="font-size:12px; display:flex; align-items:center; gap:4px; margin-right:8px;">
+            <input type="checkbox" id="chkShowDig" checked onchange="drawScope()" /> 开关量
+          </label>
+          <button class="z-btn" onclick="setZoomSpan(9999)">全程</button>
+          <button class="z-btn" onclick="setZoomSpan(1.0)">1 s</button>
+          <button class="z-btn" onclick="setZoomSpan(0.12)">120 ms</button>
+          <button class="z-btn" onclick="setZoomSpan(0.036)">36 ms (单周期)</button>
+          <button class="z-btn" onclick="setZoomSpan(0.008)">8 ms (脉冲沿)</button>
+        </div>
+      </div>
+
+      <canvas id="scopeCanvas" class="scope" width="1280" height="420"></canvas>
+      <div class="dl-row" id="dlRow"></div>
+    </div>
+
+    <div class="card" id="diagCard" style="display:none;">
+      <h2>时频谱与三相桥臂诊断总览图</h2>
+      <img id="diagImg" class="diag-img" alt="Diagnostic Plot" />
+    </div>
+  </div>
+</div>
+
+<!-- TAB 2: REMOTE CUDA / CPU TRAINING CONSOLE -->
+<div class="layout hidden" id="tabTrain">
+  <div class="card">
+    <h2>远端 NVIDIA GPU / CPU 训练参数</h2>
+    <div class="field">
+      <label>计算设备</label>
+      <select id="trDevice">
+        <option value="auto">Auto (检测到 CUDA 自动启用 AMP 混合精度)</option>
+        <option value="cuda">cuda (NVIDIA GPU)</option>
+        <option value="cpu">cpu</option>
+      </select>
+    </div>
+    <div class="row-2">
+      <div class="field">
+        <label>训练步数 (Steps)</label>
+        <input type="number" id="trSteps" value="400" min="10" max="50000" />
+      </div>
+      <div class="field">
+        <label>Batch Size (空=自动 24/12)</label>
+        <input type="number" id="trBatch" placeholder="CUDA:24 / CPU:12" min="2" max="256" />
+      </div>
+    </div>
+    <div class="row-2">
+      <div class="field">
+        <label>模型通道宽度 (base_ch)</label>
+        <select id="trBaseCh">
+          <option value="28">28 (标准 1.18M 参数，CPU/GPU 通用)</option>
+          <option value="44">44 (增强 2.9M 参数，推荐远端 N 卡)</option>
+          <option value="56">56 (旗舰 4.7M 参数，大显存 N 卡)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>峰值学习率 (LR)</label>
+        <input type="number" id="trLr" value="0.0018" step="0.0002" />
+      </div>
+    </div>
+    <div class="row-2">
+      <div class="field">
+        <label>合成进程数 (Workers)</label>
+        <input type="number" id="trWorkers" placeholder="CUDA自动多进程" min="0" max="32" />
+      </div>
+      <div class="field">
+        <label>保存权重文件名</label>
+        <input type="text" id="trCkptName" value="em_restore_net.pt" />
+      </div>
+    </div>
+    <div class="checks">
+      <label><input type="checkbox" id="trScratch" /> 从零初始化训练（不勾则基于同名权重热启动微调）</label>
+    </div>
+    <div style="display:flex; gap:8px;">
+      <button class="btn-primary" id="btnTrainStart" onclick="startTraining()">启动在线配方合成训练</button>
+      <button class="btn-danger" onclick="stopTraining()">停止并保存最优</button>
+    </div>
+    <div class="prog-txt" id="trStatusMsg" style="margin-top:12px; color:var(--cyan);">就绪</div>
+  </div>
+
+  <div class="main-col">
+    <div class="card">
+      <h2>实时收敛曲线（总损失 Loss &amp; 极端退化脉冲 F1）</h2>
+      <canvas id="trainCanvas" class="scope" style="height:260px; cursor:default;" width="1100" height="260"></canvas>
+      <div style="max-height:300px; overflow-y:auto;">
+        <table class="log-tbl">
+          <thead>
+            <tr><th>Step</th><th>耗时 (s)</th><th>Device</th><th>Loss</th><th>Mild F1</th><th>Extreme F1</th><th>极性锁定</th><th>RMSE</th></tr>
+          </thead>
+          <tbody id="trainLogBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+let sysData = null;
+let curSession = null;
+let curAudioMode = 'analog';
+let waveData = null;
+let viewT0 = 0.0;
+let viewT1 = 1.0;
+let totalDur = 1.0;
+let fetchTimer = null;
+let isDragging = false;
+let dragStartX = 0;
+let dragStartT0 = 0;
+let trainPollTimer = null;
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('tabRestore').classList.toggle('hidden', name !== 'restore');
+  document.getElementById('tabTrain').classList.toggle('hidden', name !== 'train');
+  if (name === 'train') pollTrainStatus();
+}
+
+const dz = document.getElementById('dropzone');
+const fi = document.getElementById('fileInput');
+dz.addEventListener('dragover', e => { e.preventDefault(); dz.classList.add('drag'); });
+dz.addEventListener('dragleave', () => dz.classList.remove('drag'));
+dz.addEventListener('drop', e => {
+  e.preventDefault(); dz.classList.remove('drag');
+  if (e.dataTransfer.files.length) {
+    fi.files = e.dataTransfer.files;
+    document.getElementById('fileLabel').textContent = fi.files[0].name;
+  }
+});
+fi.addEventListener('change', () => {
+  if (fi.files.length) document.getElementById('fileLabel').textContent = fi.files[0].name;
+});
+
+async function refreshSystem(autoSelectFirst = false) {
+  const res = await fetch('/api/system');
+  sysData = await res.json();
+  const hw = sysData.hardware;
+  const badge = document.getElementById('hwBadge');
+  if (hw.cuda_available) {
+    badge.innerHTML = `<strong>CUDA GPU</strong> · ${hw.device_name} (${hw.vram_total_gb} GB · AMP ${hw.amp_dtype})`;
+    badge.style.color = '#2ee89e';
+  } else {
+    badge.innerHTML = `<strong>CPU 模式</strong> · ${hw.device_name} (PyTorch ${hw.torch_version})`;
+  }
+
+  const selCkpt = document.getElementById('selCkpt');
+  selCkpt.innerHTML = '';
+  sysData.checkpoints.forEach(c => {
+    const opt = document.createElement('option');
+    opt.value = c.name;
+    opt.textContent = `${c.name} (V${c.version||3}, step ${c.step||0})`;
+    selCkpt.appendChild(opt);
+  });
+
+  const sList = document.getElementById('sessionList');
+  sList.innerHTML = '';
+  sysData.sessions.forEach(s => {
+    const div = document.createElement('div');
+    div.className = 'sess-item' + (curSession && curSession.session_id === s.session_id ? ' active' : '');
+    const rmseTxt = s.active_plateau_rmse != null ? `RMSE ${s.active_plateau_rmse}` : '';
+    div.innerHTML = `<div class="sess-title">${s.prefix}</div>
+      <div class="sess-sub">${s.duration_s}s @ ${s.sample_rate_hz}Hz · ${rmseTxt} · ${s.device_used}</div>`;
+    div.onclick = () => loadSession(s);
+    sList.appendChild(div);
+  });
+
+  if (autoSelectFirst && !curSession && sysData.sessions.length > 0) {
+    loadSession(sysData.sessions[0]);
+  }
+}
+
+async function startRestore() {
+  const fd = new FormData();
+  if (fi.files.length > 0) fd.append('file', fi.files[0]);
+  fd.append('server_path', document.getElementById('serverPath').value);
+  fd.append('device', document.getElementById('selDevice').value);
+  fd.append('ckpt', document.getElementById('selCkpt').value);
+  fd.append('polarity', document.getElementById('selPol').value);
+  fd.append('switch_penalty', document.getElementById('inpPen').value);
+  fd.append('t_start', document.getElementById('inpT0').value);
+  fd.append('t_end', document.getElementById('inpT1').value);
+  fd.append('pre_denoise', document.getElementById('chkDenoise').checked ? 'true' : 'false');
+  fd.append('comb_notch', document.getElementById('chkComb').checked ? 'true' : 'false');
+
+  const btn = document.getElementById('btnRun');
+  const pw = document.getElementById('progWrap');
+  const pb = document.getElementById('progBar');
+  const pt = document.getElementById('progTxt');
+  btn.disabled = true;
+  pw.style.display = 'block';
+  pb.style.width = '4%';
+  pt.textContent = '正在上传并启动任务...';
+
+  try {
+    const r = await fetch('/api/restore', { method: 'POST', body: fd });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || '提交失败');
+    const jid = data.job_id;
+    const poll = setInterval(async () => {
+      const sr = await fetch(`/api/restore/status/${jid}`);
+      const st = await sr.json();
+      pb.style.width = `${Math.round((st.progress || 0) * 100)}%`;
+      pt.textContent = st.message || st.status;
+      if (st.status === 'done') {
+        clearInterval(poll);
+        btn.disabled = false;
+        await refreshSystem();
+        const match = sysData.sessions.find(x => x.session_id === st.session_id);
+        if (match) loadSession(match);
+      } else if (st.status === 'error') {
+        clearInterval(poll);
+        btn.disabled = false;
+        pt.style.color = '#fb7185';
+      }
+    }, 450);
+  } catch (err) {
+    btn.disabled = false;
+    pt.textContent = '错误: ' + err.message;
+  }
+}
+
+async function loadSession(s) {
+  curSession = s;
+  document.querySelectorAll('.sess-item').forEach(el => {
+    el.classList.toggle('active', el.querySelector('.sess-title').textContent === s.prefix);
+  });
+  document.getElementById('mDur').textContent = `${s.duration_s}s / ${(s.sample_rate_hz/1000).toFixed(1)}kHz`;
+  document.getElementById('mRmse').textContent = s.active_plateau_rmse != null ? s.active_plateau_rmse : '--';
+  document.getElementById('mPsi').textContent = `${s.spatial_demix_psi_deg >= 0 ? '+' : ''}${s.spatial_demix_psi_deg || 0}°`;
+  document.getElementById('mClean').textContent = `-${s.mechanical_rumble_removed_pct || 0}% / ${s.declicked_arcing_pct || 0}%`;
+  document.getElementById('mEdges').textContent = (s.switching_events || 0).toLocaleString();
+
+  totalDur = s.duration_s || 10.0;
+  viewT0 = Math.max(0, totalDur * 0.25);
+  viewT1 = Math.min(totalDur, viewT0 + Math.min(0.05, totalDur));
+
+  updateAudioSource(false);
+  renderDownloads(s);
+
+  const diagCard = document.getElementById('diagCard');
+  if (s.files.diagnostic_png) {
+    diagCard.style.display = 'block';
+    document.getElementById('diagImg').src = `/api/session/${encodeURIComponent(s.session_id)}/file/${encodeURIComponent(s.files.diagnostic_png)}`;
+  } else {
+    diagCard.style.display = 'none';
+  }
+  await fetchWaveform();
+}
+
+function renderDownloads(s) {
+  const row = document.getElementById('dlRow');
+  row.innerHTML = '';
+  const items = [
+    ['analog_wav', '下载模拟线电压 WAV'],
+    ['digital_wav', '下载纯开关量 WAV'],
+    ['stereo_wav', '下载双声道对照 WAV'],
+    ['gates_wav', '下载三相桥臂 4ch WAV'],
+    ['edges_csv', '下载开关沿序列 CSV'],
+    ['diagnostic_png', '下载时频诊断图 PNG'],
+  ];
+  items.forEach(([key, lbl]) => {
+    const fn = s.files[key];
+    if (!fn) return;
+    const a = document.createElement('a');
+    a.className = 'dl-link';
+    a.href = `/api/session/${encodeURIComponent(s.session_id)}/file/${encodeURIComponent(fn)}?download=1`;
+    a.textContent = lbl;
+    row.appendChild(a);
+  });
+}
+
+function switchAudioMode(mode) {
+  curAudioMode = mode;
+  ['raw', 'analog', 'digital', 'stereo'].forEach(m => {
+    document.getElementById('ab_' + m).classList.toggle('active', m === mode);
+  });
+  updateAudioSource(true);
+}
+
+function updateAudioSource(preserveTime) {
+  if (!curSession) return;
+  const player = document.getElementById('audioPlayer');
+  const mapKey = { raw: 'raw_wav', analog: 'analog_wav', digital: 'digital_wav', stereo: 'stereo_wav' };
+  const fn = curSession.files[mapKey[curAudioMode]] || curSession.files.analog_wav;
+  if (!fn) return;
+  const oldT = player.currentTime || 0;
+  const wasPlaying = !player.paused;
+  player.src = `/api/session/${encodeURIComponent(curSession.session_id)}/file/${encodeURIComponent(fn)}`;
+  if (preserveTime) {
+    player.addEventListener('loadedmetadata', function once() {
+      player.removeEventListener('loadedmetadata', once);
+      player.currentTime = Math.min(oldT, player.duration || oldT);
+      if (wasPlaying) player.play();
+    });
+  }
+}
+
+function jumpScopeToAudio() {
+  if (!curSession) return;
+  const player = document.getElementById('audioPlayer');
+  const span = Math.min(0.04, totalDur);
+  viewT0 = Math.max(0, Math.min(totalDur - span, player.currentTime - span * 0.5));
+  viewT1 = viewT0 + span;
+  fetchWaveform();
+}
+
+function setZoomSpan(span) {
+  if (!curSession) return;
+  if (span >= totalDur) {
+    viewT0 = 0; viewT1 = totalDur;
+  } else {
+    const mid = 0.5 * (viewT0 + viewT1);
+    viewT0 = Math.max(0, Math.min(totalDur - span, mid - 0.5 * span));
+    viewT1 = viewT0 + span;
+  }
+  fetchWaveform();
+}
+
+async function fetchWaveform() {
+  if (!curSession) return;
+  const url = `/api/session/${encodeURIComponent(curSession.session_id)}/waveform?t0=${viewT0.toFixed(6)}&t1=${viewT1.toFixed(6)}&max_pts=2400`;
+  const res = await fetch(url);
+  if (!res.ok) return;
+  waveData = await res.json();
+  totalDur = waveData.duration || totalDur;
+  drawScope();
+}
+
+function scheduleFetch() {
+  if (fetchTimer) clearTimeout(fetchTimer);
+  fetchTimer = setTimeout(fetchWaveform, 55);
+}
+
+const canvas = document.getElementById('scopeCanvas');
+canvas.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (!curSession) return;
+  const rect = canvas.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+  const span = viewT1 - viewT0;
+  const factor = e.deltaY < 0 ? 0.72 : 1.38;
+  const newSpan = Math.max(0.0015, Math.min(totalDur, span * factor));
+  const anchor = viewT0 + ratio * span;
+  viewT0 = Math.max(0, Math.min(totalDur - newSpan, anchor - ratio * newSpan));
+  viewT1 = viewT0 + newSpan;
+  scheduleFetch();
+}, { passive: false });
+
+canvas.addEventListener('mousedown', e => {
+  isDragging = true;
+  dragStartX = e.clientX;
+  dragStartT0 = viewT0;
+});
+window.addEventListener('mouseup', () => { isDragging = false; });
+window.addEventListener('mousemove', e => {
+  if (!isDragging || !curSession) return;
+  const rect = canvas.getBoundingClientRect();
+  const dx = (e.clientX - dragStartX) / rect.width;
+  const span = viewT1 - viewT0;
+  viewT0 = Math.max(0, Math.min(totalDur - span, dragStartT0 - dx * span));
+  viewT1 = viewT0 + span;
+  scheduleFetch();
+});
+
+function drawScope() {
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width, H = canvas.height;
+  ctx.fillStyle = '#050806';
+  ctx.fillRect(0, 0, W, H);
+
+  const splitY = Math.round(H * 0.66);
+  // Grid
+  ctx.strokeStyle = '#132a19';
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 10; i++) {
+    const x = (W * i) / 10;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke();
+  }
+  for (let j = 1; j < 8; j++) {
+    const y = (splitY * j) / 8;
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke();
+  }
+
+  const midTop = splitY * 0.5;
+  const scaleTop = splitY * 0.36;
+  ctx.strokeStyle = '#7f1d1d';
+  ctx.beginPath(); ctx.moveTo(0, midTop); ctx.lineTo(W, midTop); ctx.stroke();
+  ctx.strokeStyle = '#1f4226';
+  ctx.beginPath(); ctx.moveTo(0, splitY); ctx.lineTo(W, splitY); ctx.stroke();
+
+  if (!waveData || !waveData.t || waveData.t.length < 2) return;
+  const t = waveData.t;
+  const tMin = t[0], tSpan = Math.max(1e-9, t[t.length - 1] - tMin);
+  const spanMs = (viewT1 - viewT0) * 1000;
+  document.getElementById('scopeInfo').textContent =
+    `窗口: ${viewT0.toFixed(4)} s ~ ${viewT1.toFixed(4)} s (跨度 ${spanMs >= 1000 ? (spanMs/1000).toFixed(2)+' s' : spanMs.toFixed(2)+' ms'})`;
+
+  function plotTrace(arr, color, lw, isStep = false) {
+    if (!arr) return;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.beginPath();
+    for (let i = 0; i < arr.length; i++) {
+      const x = ((t[i] - tMin) / tSpan) * W;
+      const y = midTop - arr[i] * scaleTop;
+      if (i === 0) ctx.moveTo(x, y);
+      else if (isStep) {
+        const prevY = midTop - arr[i - 1] * scaleTop;
+        ctx.lineTo(x, prevY);
+        ctx.lineTo(x, y);
+      } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  if (document.getElementById('chkShowRaw').checked && waveData.raw) {
+    plotTrace(waveData.raw, 'rgba(156, 163, 175, 0.55)', 1.1, false);
+  }
+  if (document.getElementById('chkShowAna').checked && waveData.analog) {
+    plotTrace(waveData.analog, '#2ee89e', 1.5, false);
+  }
+  if (document.getElementById('chkShowDig').checked && waveData.digital) {
+    plotTrace(waveData.digital, '#fb7185', 1.4, true);
+  }
+
+  // Bottom logic analyzer: S_a, S_b, S_c
+  if (waveData.gates && waveData.gates.length === 3) {
+    const cols = ['#fb7185', '#2ee89e', '#38bdf8'];
+    const lbls = ['S_a (U)', 'S_b (V)', 'S_c (W)'];
+    const laneH = (H - splitY - 12) / 3;
+    for (let c = 0; c < 3; c++) {
+      const base = splitY + 10 + (c + 1) * laneH - 6;
+      const amp = laneH * 0.65;
+      const g = waveData.gates[c];
+      ctx.strokeStyle = cols[c];
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      for (let i = 0; i < g.length; i++) {
+        const x = ((t[i] - tMin) / tSpan) * W;
+        const y = base - g[i] * amp;
+        if (i === 0) ctx.moveTo(x, y);
+        else {
+          ctx.lineTo(x, base - g[i - 1] * amp);
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+      ctx.fillStyle = cols[c];
+      ctx.font = '11px monospace';
+      ctx.fillText(lbls[c], 8, base - amp * 0.35);
+    }
+  }
+}
+
+// --- TRAINING CONSOLE ---
+async function startTraining() {
+  const payload = {
+    device: document.getElementById('trDevice').value,
+    steps: parseInt(document.getElementById('trSteps').value || '320', 10),
+    batch_size: document.getElementById('trBatch').value || null,
+    base_ch: parseInt(document.getElementById('trBaseCh').value || '28', 10),
+    lr: parseFloat(document.getElementById('trLr').value || '0.0018'),
+    workers: document.getElementById('trWorkers').value,
+    ckpt_name: document.getElementById('trCkptName').value,
+    from_scratch: document.getElementById('trScratch').checked,
+  };
+  const r = await fetch('/api/train/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const d = await r.json();
+  if (!r.ok) {
+    document.getElementById('trStatusMsg').textContent = '启动失败: ' + (d.error || '');
+    return;
+  }
+  pollTrainStatus();
+}
+
+async function stopTraining() {
+  await fetch('/api/train/stop', { method: 'POST' });
+}
+
+async function pollTrainStatus() {
+  if (trainPollTimer) clearTimeout(trainPollTimer);
+  const r = await fetch('/api/train/status');
+  const st = await r.json();
+  document.getElementById('trStatusMsg').textContent = st.message || '';
+  document.getElementById('btnTrainStart').disabled = !!st.running;
+  renderTrainHistory(st.history || []);
+  if (st.running) {
+    trainPollTimer = setTimeout(pollTrainStatus, 1000);
+  } else {
+    refreshSystem();
+  }
+}
+
+function renderTrainHistory(hist) {
+  const tbody = document.getElementById('trainLogBody');
+  tbody.innerHTML = '';
+  hist.slice().reverse().forEach(h => {
+    const v = h.val || { mild: {}, extreme: {} };
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>${h.step}/${h.total_steps}</td><td>${h.elapsed_s}</td><td>${h.device}</td>
+      <td>${(h.tot||0).toFixed(4)}</td><td>${v.mild.pulse_f1||0}%</td>
+      <td style="color:#2ee89e;font-weight:700">${v.extreme.pulse_f1||0}%</td>
+      <td>${v.extreme.pol_lock||0}%</td><td>${v.extreme.rmse||0}</td>`;
+    tbody.appendChild(tr);
+  });
+
+  const c = document.getElementById('trainCanvas');
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#050806';
+  ctx.fillRect(0, 0, c.width, c.height);
+  if (hist.length < 2) return;
+
+  const maxStep = Math.max(...hist.map(x => x.step), 1);
+  const maxLoss = Math.max(...hist.map(x => x.tot || 1), 1.0);
+
+  // Loss curve (amber)
+  ctx.strokeStyle = '#fbbf24'; ctx.lineWidth = 2; ctx.beginPath();
+  hist.forEach((h, i) => {
+    const x = 40 + ((c.width - 70) * h.step) / maxStep;
+    const y = c.height - 25 - ((c.height - 45) * (h.tot / maxLoss));
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // Extreme F1 curve (emerald, 0..100%)
+  ctx.strokeStyle = '#2ee89e'; ctx.lineWidth = 2; ctx.beginPath();
+  hist.forEach((h, i) => {
+    const f1 = (h.val && h.val.extreme ? h.val.extreme.pulse_f1 : 0) / 100.0;
+    const x = 40 + ((c.width - 70) * h.step) / maxStep;
+    const y = c.height - 25 - (c.height - 45) * f1;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+refreshSystem(true);
+</script>
+</body>
+</html>
