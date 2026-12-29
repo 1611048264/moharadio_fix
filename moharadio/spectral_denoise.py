@@ -665,7 +665,7 @@ def track_subsample_T1_and_demix_spatial(
     hop = max(256, int(0.025 * sr))
     win_l = max(1024, int(0.085 * sr))
     nfft_ac = 1 << int(np.ceil(np.log2(2 * win_l)))
-    l_min = max(16, int(sr / (2.0 * 145.0)))
+    l_min = max(12, int(sr / (2.0 * 170.0)))
     l_max = min(win_l - 6, int(sr / (2.0 * 14.0)))
 
     centers: list[int] = []
@@ -843,31 +843,36 @@ def track_slanted_f1_and_denoise_stft(
     mid_m = (freqs >= 180.0) & (freqs <= 4200.0)
     e_mid_init = float(np.sum(mag[:, mid_m] ** 2)) + 1e-15
 
-    # 1. Stationary Horizontal Tonal-Comb Suppression (df/dt == 0 lines)
+    # 1. Stationary Horizontal Tonal-Comb Suppression (df/dt == 0 auxiliary SIV / mains lines)
+    # CRITICAL GUARD: Never mistake constant-speed cruising VVVF harmonics (e.g. 40% of clip at constant f1=110 Hz)
+    # for stationary interference! Only treat quiet frames as "idle" when switching band power genuinely drops <20% of peak,
+    # and require non-idle stationary lines to persist across >=92% of the entire recording (8th percentile / 85th > 0.36).
     gain_stat = np.ones_like(mag)
     comb_pct = 0.0
-    if remove_stationary and T >= 10:
-        q_low = np.percentile(mag, 22 if T >= 30 else 12, axis=0).astype(np.float32)
+    if remove_stationary and T >= 14:
+        q_low = np.percentile(mag, 8, axis=0).astype(np.float32)
         bg_q = ndimage.median_filter(q_low, size=29)
-        stat_tonal = np.maximum(0.0, q_low - 1.18 * bg_q)
+        stat_tonal = np.maximum(0.0, q_low - 1.22 * bg_q)
 
+        sw_pre = np.sqrt(np.mean(mag[:, (freqs >= 240.0) & (freqs <= 4500.0)] ** 2, axis=1))
+        sw_p90_pre = float(np.percentile(sw_pre, 90)) + 1e-12
         bb_frame = np.median(mag[:, mid_m], axis=1)
-        idle_frames = bb_frame <= np.percentile(bb_frame, 20)
+        idle_frames = (sw_pre <= 0.18 * sw_p90_pre) & (bb_frame <= 0.30 * float(np.percentile(bb_frame, 88)))
         has_idle = int(np.sum(idle_frames)) >= 4
         if has_idle:
             idle_med = np.median(mag[idle_frames], axis=0).astype(np.float32)
             bg_idle = ndimage.median_filter(idle_med, size=29)
-            idle_tonal = np.maximum(0.0, idle_med - 1.15 * bg_idle)
+            idle_tonal = np.maximum(0.0, idle_med - 1.18 * bg_idle)
             stat_tonal = np.maximum(stat_tonal, idle_tonal)
 
-        p82_t = np.percentile(mag, 82, axis=0).astype(np.float32) + 1e-12
-        is_stat = (q_low / p82_t) > 0.24
+        p85_t = np.percentile(mag, 85, axis=0).astype(np.float32) + 1e-12
+        is_stat = (q_low / p85_t) > 0.36
         if has_idle:
-            is_stat = is_stat | (idle_tonal > 0.35 * bg_idle)
+            is_stat = is_stat | (idle_tonal > 0.40 * bg_idle)
 
-        stat_prof = np.where(is_stat, stat_tonal * 1.30, 0.0).astype(np.float32)
+        stat_prof = np.where(is_stat, stat_tonal * 1.25, 0.0).astype(np.float32)
         stat_prof[freqs < 38.0] = 0.0
-        gain_stat = np.maximum(0.03, 1.0 - (stat_prof[None, :] / (mag + 1e-11)) ** 2)
+        gain_stat = np.maximum(0.05, 1.0 - (stat_prof[None, :] / (mag + 1e-11)) ** 2)
         e_after_stat = float(np.sum((mag[:, mid_m] * gain_stat[:, mid_m]) ** 2))
         comb_pct = max(0.0, (1.0 - e_after_stat / e_mid_init) * 100.0)
         if comb_pct < 0.15:
@@ -876,14 +881,14 @@ def track_slanted_f1_and_denoise_stft(
 
     mag1 = mag * gain_stat
 
-    # 2. Anti-Aliased Continuous Slanted-Line Trajectory Tracker f1(t)
-    F_sal = min(F_bins, int(round(3600.0 / df)))
+    # 2. Anti-Aliased Continuous Slanted-Line Trajectory Tracker f1(t) (up to 165 Hz for high-speed traction!)
+    F_sal = min(F_bins, int(round(4600.0 / df)))
     bg_2d = ndimage.median_filter(mag1[:, :F_sal], size=(1, 23))
     ridge_sal = np.maximum(0.0, mag1[:, :F_sal] - 1.15 * bg_2d)
-    frame_scale = np.percentile(mag1[:, (freqs >= 150.0) & (freqs <= 3200.0)], 92, axis=1, keepdims=True) + 1e-9
+    frame_scale = np.percentile(mag1[:, (freqs >= 150.0) & (freqs <= 3800.0)], 92, axis=1, keepdims=True) + 1e-9
     ridge_norm = ridge_sal / frame_scale
 
-    f_grid = np.linspace(3.0, 115.0, 225, dtype=np.float32)  # 0.5 Hz grid
+    f_grid = np.linspace(2.0, 165.0, 327, dtype=np.float32)  # 0.5 Hz grid covering 2..165 Hz
     G = len(f_grid)
 
     harm_pos = [(5, 2.10), (7, 1.75), (11, 1.15), (13, 1.05), (17, 1.00), (19, 0.85), (23, 0.80), (25, 0.85)]
@@ -910,7 +915,7 @@ def track_slanted_f1_and_denoise_stft(
 
     score_harm = np.maximum(0.0, score_harm) * np.clip((hit_count - 1.5) / 2.5, 0.15, 1.0)
 
-    cand_fcs = [450.0, 500.0, 525.0, 600.0, 750.0, 850.0, 1000.0]
+    cand_fcs = [420.0, 450.0, 500.0, 525.0, 600.0, 750.0, 840.0, 1000.0, 1100.0, 1350.0, 1500.0, 2000.0, 2750.0]
     score_vfan = np.zeros((T, G), dtype=np.float32)
     f_v_mask = (f_grid >= 5.5) & (f_grid <= 36.0)
     f_sub = f_grid[f_v_mask]
@@ -947,12 +952,15 @@ def track_slanted_f1_and_denoise_stft(
     sw_min = float(np.percentile(sw_rms, 8))
     pk_p90 = float(np.percentile(sw_pk, 90)) + 1e-12
     pk_min = float(np.percentile(sw_pk, 8))
-    if sw_min < 0.30 * sw_p90:
-        thr_rms = sw_min + 0.075 * (sw_p90 - sw_min)
-        g_rms = np.clip((sw_rms - thr_rms) / (0.11 * (sw_p90 - sw_min) + 1e-12), 0.0, 1.0)
-        thr_pk = pk_min + 0.042 * (pk_p90 - pk_min)
-        g_pk = np.clip((sw_pk - thr_pk) / (0.07 * (pk_p90 - pk_min) + 1e-12), 0.0, 1.0)
-        act_frame = np.maximum(g_rms, 0.85 * g_pk)
+    # Only apply idle gating when the recording genuinely contains quiet coasting/station-stop silence
+    # (sw_min < 0.12 * sw_p90 AND pk_min < 0.16 * pk_p90); prevents muting low-duty breakaway pulses (e.g. t=1..4s)
+    # in continuous recordings that have no station-stop silence!
+    if sw_min < 0.12 * sw_p90 and pk_min < 0.16 * pk_p90:
+        thr_rms = sw_min + 0.055 * (sw_p90 - sw_min)
+        g_rms = np.clip((sw_rms - thr_rms) / (0.09 * (sw_p90 - sw_min) + 1e-12), 0.0, 1.0)
+        thr_pk = pk_min + 0.035 * (pk_p90 - pk_min)
+        g_pk = np.clip((sw_pk - thr_pk) / (0.06 * (pk_p90 - pk_min) + 1e-12), 0.0, 1.0)
+        act_frame = np.maximum(g_rms, 0.90 * g_pk)
     else:
         act_frame = np.ones(T, dtype=np.float64)
     # Use morphological closing so brief <350ms signal dropouts inside an active run stay active!

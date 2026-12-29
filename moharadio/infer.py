@@ -22,23 +22,31 @@ from .model import EMRestoreNet
 from .spectral_denoise import DenoiseReport, denoise_em_recording
 
 
-def auto_preintegrate_dvdt_pickup(mono: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
-    """Detect high-pass dV/dt capacitive/derivative pickup (f_HP > 1.2 kHz) & relocate pole to 200 Hz."""
-    N = len(mono)
-    if N < sr:
-        return mono, 0.0
-    X = np.fft.rfft(mono.astype(np.float64))
+def auto_preintegrate_dvdt_pickup(mono_raw: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
+    """Detect TRUE dV/dt derivative needle probes (f_HP > 1.5 kHz) on RAW input & relocate pole.
+
+    Must be evaluated on RAW input (before sub-f1 rumble removal) and satisfy true derivative
+    Fourier physics: a square wave has |V(f)| ~ 1/f, whereas a true dV/dt probe multiplies by f
+    to yield a flat high-band spectrum (vhi/hi >= 0.46) AND heavily attenuated <160 Hz fundamental
+    band (hi/f1 >= 2.2). Prevents false +24 dB low-freq integration on high-carrier (2.7 kHz) or
+    high-f1 (110+ Hz) voltage waveforms!
+    """
+    N = len(mono_raw)
+    if N < sr or sr < 16000:
+        return mono_raw, 0.0
+    X = np.fft.rfft(mono_raw.astype(np.float64))
     freqs = np.fft.rfftfreq(N, 1.0 / sr)
     mag = np.abs(X)
-    rms_vlo = float(np.sqrt(np.mean(mag[(freqs >= 40.0) & (freqs <= 250.0)] ** 2))) + 1e-12
-    rms_lo = float(np.sqrt(np.mean(mag[(freqs >= 300.0) & (freqs <= 850.0)] ** 2))) + 1e-12
-    rms_hi = float(np.sqrt(np.mean(mag[(freqs >= 1000.0) & (freqs <= 3200.0)] ** 2))) + 1e-12
-    if not ((rms_hi / rms_vlo > 0.65) and (rms_hi / rms_lo > 0.88)):
-        return mono, 0.0
+    rms_f1 = float(np.sqrt(np.mean(mag[(freqs >= 25.0) & (freqs <= 160.0)] ** 2))) + 1e-12
+    rms_lo = float(np.sqrt(np.mean(mag[(freqs >= 250.0) & (freqs <= 900.0)] ** 2))) + 1e-12
+    rms_hi = float(np.sqrt(np.mean(mag[(freqs >= 1100.0) & (freqs <= 3500.0)] ** 2))) + 1e-12
+    rms_vhi = float(np.sqrt(np.mean(mag[(freqs >= 3500.0) & (freqs <= min(9000.0, sr * 0.44))] ** 2))) + 1e-12
+    if not ((rms_hi / rms_f1 > 2.20) and (rms_hi / rms_lo > 1.35) and (rms_vhi / rms_hi > 0.46)):
+        return mono_raw, 0.0
 
-    f_deriv = float(np.clip(2200.0 + 3000.0 * (rms_hi / rms_lo - 0.88), 2200.0, 3400.0))
+    f_deriv = float(np.clip(2000.0 + 1800.0 * (rms_hi / rms_lo - 1.35), 2000.0, 3200.0))
     f_s = np.maximum(freqs, 0.5)
-    G_reloc = ((f_deriv + 1j * f_s) / (200.0 + 1j * f_s)) * ((freqs / np.sqrt(freqs ** 2 + 25.0 ** 2)) ** 2)
+    G_reloc = ((f_deriv + 1j * f_s) / (220.0 + 1j * f_s)) * ((freqs / np.sqrt(freqs ** 2 + 28.0 ** 2)) ** 2)
     G_reloc[0] = 0.0
     y_out = np.fft.irfft(X * G_reloc, n=N)
     return y_out, round(f_deriv, 1)
@@ -161,15 +169,20 @@ def suppress_phase_c_echo_crosstalk(
     echo_120 = valid & edge_zone[im] & edge_zone[ip]
     prim_amp = 0.5 * (d_env[im] + d_env[ip])
     attenuated = d_env < (0.64 * prim_amp)
-    in_peak_zone = np.abs(f1_rest) > 0.52
+    # Guard: Phase-C mid-plateau crosstalk bridging ONLY applies inside wide clamped plateaus
+    # (local +-2.0 ms active duty >= 72%, e.g. Siemens W3/W5/W7 or 1P), NEVER across legitimate 0V gaps
+    # between narrow asynchronous carrier pulses!
+    plat_win = max(15, int(round(0.0040 * sr))) | 1
+    local_duty = ndimage.uniform_filter1d((np.abs(q_init) == 1).astype(np.float64), size=plat_win)
+    in_wide_plateau = (np.abs(f1_rest) > 0.52) & (local_duty >= 0.72)
 
-    xtalk_core = echo_120 & attenuated & in_peak_zone
+    xtalk_core = echo_120 & attenuated & in_wide_plateau
     if not np.any(xtalk_core):
         return v_rest, q_init, 0
 
     dil_w = max(5, int(round(0.00030 * sr)))
     xtalk_mask = ndimage.maximum_filter1d(xtalk_core.astype(np.uint8), size=2 * dil_w + 1) > 0
-    xtalk_mask &= in_peak_zone
+    xtalk_mask &= in_wide_plateau
 
     p_clean = p_rest.copy()
     pos_x = xtalk_mask & (f1_rest > 0)
@@ -284,7 +297,7 @@ def infer_full_stream(
     win = np.hanning(clen)
 
     padded = np.pad(sig, (hop, clen), mode="reflect")
-    padded_corr = np.pad(corr_48k, (hop, clen), mode="constant", constant_values=0.0) if corr_48k is not None else None
+    padded_act = np.pad(act_48k, (hop, clen), mode="edge") if act_48k is not None else None
     starts = [i0 for i0 in range(0, total + hop, hop) if i0 + clen <= len(padded)]
 
     v_acc = np.zeros(len(padded), dtype=np.float64)
@@ -297,8 +310,22 @@ def infer_full_stream(
     for b0 in range(0, len(starts), batch_size):
         sub = starts[b0:b0 + batch_size]
         x_np = np.stack([padded[i0:i0 + clen] for i0 in sub], axis=0)
+        # Adaptive per-chunk reference scale: preserves quiet narrow-pulse startup (e.g. 20% of full-speed amplitude)
+        # while flooring at global_ref during coasting/idle silence so background hiss is never amplified!
+        r_list = []
+        for k_i, i0 in enumerate(sub):
+            c_p985 = float(np.percentile(np.abs(x_np[k_i]), 98.5))
+            is_act_c = (
+                (float(np.mean(padded_act[i0:i0 + clen] > 0.35)) >= 0.15)
+                if padded_act is not None
+                else (c_p985 >= 0.16 * ref_val)
+            )
+            if is_act_c and c_p985 >= 0.12 * ref_val:
+                r_list.append(max(0.22 * ref_val, min(ref_val * 1.15, c_p985)))
+            else:
+                r_list.append(ref_val)
         x_bat = torch.from_numpy(x_np).to(dev, non_blocking=(dev.type == "cuda"))
-        r_bat = torch.full((len(sub),), ref_val, dtype=torch.float32, device=dev)
+        r_bat = torch.tensor(r_list, dtype=torch.float32, device=dev)
         # Note: if Stage-1 spectral_denoise already pre-inpainted corrupt_mask_hint spans,
         # sig ALREADY contains clean reconstructed EM waveform there — do NOT force skip suppression
         # via corrupt_hint (let model's internal corrupt_detector gate only remaining uncleaned anomalies!).
@@ -508,17 +535,18 @@ def restore_file(
     mono_slice = mono_slice * float(polarity)
     model, ckpt_meta, dev = load_trained_model(ckpt_p, device=device, num_threads=threads)
 
+    # Evaluate true dV/dt derivative probe physics on RAW mono_slice BEFORE sub-f1 rumble cut!
+    mono_pre, f_deriv_hz = auto_preintegrate_dvdt_pickup(mono_slice, sr)
+
     dn_rep: DenoiseReport | None = None
     if pre_denoise:
         if status_cb:
             status_cb("denoising", 0.14, "Running slanted-ridge denoising, burst inpainting & spatial demixing...")
-        mono_clean, dn_rep = denoise_em_recording(
-            mono_slice, sr, remove_stationary=comb_notch, inpaint_bursts=inpaint_bursts
+        mono_proc, dn_rep = denoise_em_recording(
+            mono_pre, sr, remove_stationary=comb_notch, inpaint_bursts=inpaint_bursts
         )
     else:
-        mono_clean = mono_slice
-
-    mono_proc, f_deriv_hz = auto_preintegrate_dvdt_pickup(mono_clean, sr)
+        mono_proc = mono_pre
 
     if status_cb:
         status_cb("inferring", 0.25, f"Running neural restoration on {dev} ({len(mono_slice)/sr:.1f}s)...")
@@ -541,20 +569,22 @@ def restore_file(
         progress_cb=_on_prog,
     )
 
-    # Combine Stage-1 spectral spans and Stage-2 neural skip-gated spans (>0.45 confidence)
-    merged_mask = (corr_prob >= 0.45) if inpaint_bursts else np.zeros(len(v_rest), dtype=bool)
-    if dn_rep is not None and dn_rep.corruption_mask is not None and inpaint_bursts:
-        merged_mask = merged_mask | (dn_rep.corruption_mask >= 0.35)
+    # Report verified flanking-anchor Stage-1 inpainted spans when pre_denoise is enabled;
+    # fall back to high-confidence (>=0.78) neural blind detector only when pre_denoise is disabled.
     all_spans: list[list[float]] = []
-    if np.any(merged_mask):
-        m_idx = np.flatnonzero(merged_mask)
-        for run in np.split(m_idx, np.where(np.diff(m_idx) > int(0.008 * sr))[0] + 1):
-            if len(run) >= max(16, int(0.004 * sr)):
-                all_spans.append([round(int(run[0]) / sr, 4), round((int(run[-1]) + 1) / sr, 4)])
-    total_inpaint_pct = round(100.0 * float(np.mean(merged_mask)), 3)
-    if dn_rep is not None and all_spans and not dn_rep.inpainted_spans:
-        dn_rep.inpainted_spans = [(s[0], s[1]) for s in all_spans]
-        dn_rep.inpainted_burst_pct = total_inpaint_pct
+    total_inpaint_pct = 0.0
+    if inpaint_bursts:
+        if dn_rep is not None:
+            all_spans = [[round(s[0], 4), round(s[1], 4)] for s in dn_rep.inpainted_spans]
+            total_inpaint_pct = dn_rep.inpainted_burst_pct
+        else:
+            merged_mask = corr_prob >= 0.78
+            if np.any(merged_mask):
+                m_idx = np.flatnonzero(merged_mask)
+                for run in np.split(m_idx, np.where(np.diff(m_idx) > int(0.008 * sr))[0] + 1):
+                    if len(run) >= max(16, int(0.006 * sr)):
+                        all_spans.append([round(int(run[0]) / sr, 4), round((int(run[-1]) + 1) / sr, 4)])
+                total_inpaint_pct = round(100.0 * float(np.mean(merged_mask)), 3)
 
     if status_cb:
         status_cb("exporting", 0.84, "Reconstructing 3-phase bridge gates & exporting WAV/CSV...")

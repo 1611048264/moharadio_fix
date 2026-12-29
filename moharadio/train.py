@@ -79,11 +79,15 @@ def _synthesize_single_sample(
     edges = np.zeros(N, dtype=np.float32)
     edges[1:] = (q_ab[1:] != q_ab[:-1]).astype(np.float32)
     near_edge = (np.convolve(edges, np.ones(7, dtype=np.float32), mode="same") > 0).astype(np.float32)
-    # Boost loss focus inside episodic burst-corrupted spans so model masters waveform prediction!
+    # Inverse-duty active pulse boost so ultra-narrow 2%..8% duty breakaway pulses (e.g. t=0.4..3s)
+    # are never drowned out by 95%+ zero background samples!
+    act_bin = (np.abs(q_ab) > 0).astype(np.float32)
+    act_duty = float(np.mean(act_bin))
+    duty_boost = float(np.clip(0.24 / max(act_duty, 0.025), 0.85, 5.5)) if act_duty > 1e-4 else 1.0
     w = (
         1.0
-        + 0.75 * (np.abs(q_ab) > 0).astype(np.float32)
-        + 2.4 * near_edge
+        + duty_boost * act_bin
+        + 2.5 * near_edge
         + 2.3 * true_corrupt * (1.0 + 0.8 * near_edge)
     )
 

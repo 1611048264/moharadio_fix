@@ -365,9 +365,9 @@ class EMRestoreNet(nn.Module):
         else:
             m_eff_t3 = m_prob_t3
 
-        # Dead-zone < 0.12 ensures clean frames suffer ZERO skip attenuation (100% microsecond edge sharpness)
+        # High confidence dead-zone < 0.55 ensures clean high-freq (2.7kHz) & narrow-duty frames suffer ZERO skip attenuation!
         if enable_inpaint:
-            g_t3 = torch.clamp((m_eff_t3 - 0.12) / 0.88, 0.0, 1.0)
+            g_t3 = torch.clamp((m_eff_t3 - 0.55) / 0.45, 0.0, 1.0)
         else:
             g_t3 = torch.zeros_like(m_eff_t3)
 

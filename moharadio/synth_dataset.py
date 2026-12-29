@@ -303,34 +303,40 @@ def synthesize_recipe_segment(
         }
 
     band = rng.choice(
-        ["very_low", "low_mid", "mid_high", "high_sync", "full_1p"],
-        p=[0.14, 0.30, 0.24, 0.22, 0.10],
+        ["ultra_low_breakaway", "very_low", "low_mid", "mid_high", "high_sync", "full_1p"],
+        p=[0.14, 0.16, 0.26, 0.20, 0.16, 0.08],
     )
-    if band == "very_low":
-        f_start = rng.uniform(1.8, 12.0)
-        f_end = np.clip(f_start + rng.uniform(-5.0, 8.0) * dur_s, 1.5, 18.0)
+    if band == "ultra_low_breakaway":
+        f_start = rng.uniform(0.45, 4.2)
+        f_end = np.clip(f_start + rng.uniform(-1.5, 4.5) * dur_s, 0.4, 7.5)
+    elif band == "very_low":
+        f_start = rng.uniform(1.8, 14.0)
+        f_end = np.clip(f_start + rng.uniform(-5.0, 9.0) * dur_s, 1.5, 22.0)
     elif band == "low_mid":
-        f_start = rng.uniform(9.0, 44.0)
-        f_end = np.clip(f_start + rng.uniform(-11.0, 11.0) * dur_s, 5.5, 52.0)
+        f_start = rng.uniform(9.0, 48.0)
+        f_end = np.clip(f_start + rng.uniform(-12.0, 12.0) * dur_s, 5.5, 56.0)
     elif band == "mid_high":
-        f_start = rng.uniform(28.0, 76.0)
-        f_end = np.clip(f_start + rng.uniform(-13.0, 13.0) * dur_s, 24.0, 88.0)
+        f_start = rng.uniform(28.0, 88.0)
+        f_end = np.clip(f_start + rng.uniform(-14.0, 14.0) * dur_s, 24.0, 102.0)
     elif band == "high_sync":
-        f_start = rng.uniform(35.0, 112.0)
-        f_end = np.clip(f_start + rng.uniform(-12.0, 12.0) * dur_s, 32.0, 120.0)
+        f_start = rng.uniform(38.0, 138.0)
+        f_end = np.clip(f_start + rng.uniform(-14.0, 14.0) * dur_s, 34.0, 150.0)
     else:
-        f_start = rng.uniform(38.0, 118.0)
-        f_end = np.clip(f_start + rng.uniform(-10.0, 10.0) * dur_s, 36.0, 124.0)
+        f_start = rng.uniform(42.0, 145.0)
+        f_end = np.clip(f_start + rng.uniform(-12.0, 12.0) * dur_s, 38.0, 155.0)
 
     f1_traj = np.linspace(f_start, f_end, N)
     theta_0 = rng.uniform(0.0, 2.0 * math.pi)
     theta_u = theta_0 + np.cumsum(2.0 * math.pi * f1_traj / sr)
 
-    f_base = rng.uniform(38.0, 76.0)  # Includes 38..42 Hz Hitachi metro base frequency!
-    vf_scale = rng.uniform(0.78, 1.16)
-    m_boost = rng.uniform(0.02, 0.08)
-    m_traj = np.clip(m_boost + vf_scale * (f1_traj / f_base), 0.03, 1.273)
-    if rng.random() < 0.14:
+    f_base = rng.uniform(38.0, 85.0)
+    vf_scale = rng.uniform(0.76, 1.18)
+    m_boost = rng.uniform(0.008, 0.045) if band == "ultra_low_breakaway" else rng.uniform(0.02, 0.08)
+    m_traj = np.clip(m_boost + vf_scale * (f1_traj / f_base), 0.016, 1.273)
+    if band == "ultra_low_breakaway" and rng.random() < 0.55:
+        # Ultra-narrow breakaway / pre-excitation pulses (2%..9% duty cycle, like t=0.4s..3.5s!)
+        m_traj = np.clip(rng.uniform(0.018, 0.095) * np.linspace(0.85, 1.15, N), 0.016, 0.14)
+    elif rng.random() < 0.14:
         m_traj *= rng.uniform(0.55, 0.85)
 
     def render_single_mode(mode_kind: str, m_override: np.ndarray | None = None) -> np.ndarray:
@@ -376,26 +382,32 @@ def synthesize_recipe_segment(
             p_line = int(rng.choice([7, 5, 3], p=[0.25, 0.50, 0.25]))
             return _eval_siemens_w_pulse(theta_u, m_cur, p_line)
 
-        if mode_kind in ("spwm", "thi", "svpwm", "dpwm1", "rand_pwm", "sync_carr", "soft_750_async"):
+        if mode_kind in ("spwm", "thi", "svpwm", "dpwm1", "rand_pwm", "sync_carr", "soft_750_async", "high_freq_igbt"):
             if mode_kind == "sync_carr":
                 cn = int(rng.choice([9, 15, 21]))
                 phi_c = cn * theta_u + rng.choice([0.0, 0.5 * math.pi, math.pi])
             elif mode_kind == "soft_750_async":
-                fc_soft = rng.uniform(680.0, 820.0)  # Covers Hitachi 751 Hz high-speed soft re-excitation!
+                fc_soft = rng.uniform(680.0, 820.0)
                 phi_c = rng.uniform(0, 2 * math.pi) + 2.0 * math.pi * fc_soft * t
+            elif mode_kind == "high_freq_igbt":
+                # Modern SiC / IGBT high-carrier startup & pre-excitation (1250 .. 3100 Hz, e.g. 2750 Hz -> 1100 Hz!)
+                fc0 = rng.uniform(1250.0, 3100.0)
+                fc1 = fc0 if rng.random() < 0.72 else np.clip(fc0 + rng.uniform(-600.0, 400.0), 900.0, 3200.0)
+                fc_t = np.linspace(fc0, fc1, N)
+                phi_c = rng.uniform(0, 2 * math.pi) + np.cumsum(2.0 * math.pi * fc_t / sr)
             elif mode_kind == "rand_pwm":
-                fc0 = rng.uniform(380.0, 1050.0)
-                dither_bw = rng.uniform(60.0, 220.0)
+                fc0 = rng.uniform(380.0, 1450.0)
+                dither_bw = rng.uniform(60.0, 240.0)
                 noise_fm = np.interp(
                     np.linspace(0, 1, N),
                     np.linspace(0, 1, max(8, int(dur_s * 120))),
                     rng.uniform(-1.0, 1.0, max(8, int(dur_s * 120))),
                 )
-                fc_t = np.clip(fc0 + dither_bw * noise_fm, 180.0, 1600.0)
+                fc_t = np.clip(fc0 + dither_bw * noise_fm, 180.0, 2200.0)
                 phi_c = rng.uniform(0, 2 * math.pi) + np.cumsum(2.0 * math.pi * fc_t / sr)
             else:
-                fc0 = rng.uniform(260.0, 1250.0)
-                fc1 = fc0 if rng.random() < 0.75 else np.clip(fc0 + rng.uniform(-180.0, 220.0), 220.0, 1400.0)
+                fc0 = rng.uniform(260.0, 1650.0)
+                fc1 = fc0 if rng.random() < 0.75 else np.clip(fc0 + rng.uniform(-220.0, 280.0), 220.0, 1850.0)
                 fc_t = np.linspace(fc0, fc1, N)
                 phi_c = rng.uniform(0, 2 * math.pi) + np.cumsum(2.0 * math.pi * fc_t / sr)
 
@@ -444,8 +456,10 @@ def synthesize_recipe_segment(
             (np.sin(theta_u - 4.0 * math.pi / 3.0) >= 0.0).astype(np.uint8),
         ], axis=1)
 
-    if band in ("very_low", "low_mid"):
-        pool = ["hitachi_rand_phase", "hitachi_rand_phase", "svpwm", "thi", "spwm", "dpwm1", "rand_pwm"]
+    if band == "ultra_low_breakaway":
+        pool = ["high_freq_igbt", "high_freq_igbt", "svpwm", "spwm", "dpwm1", "hitachi_rand_phase"]
+    elif band in ("very_low", "low_mid"):
+        pool = ["high_freq_igbt", "hitachi_rand_phase", "hitachi_rand_phase", "svpwm", "thi", "spwm", "dpwm1", "rand_pwm"]
     elif band == "mid_high":
         pool = ["hitachi_cp_qwave", "siemens_w_pulse", "hitachi_rand_phase", "svpwm", "thi", "sync_carr", "cp", "lut_chm_she"]
     elif band == "high_sync":
@@ -663,8 +677,8 @@ def degrade_em_recording(
     else:
         v_motor = v_spatial
 
-    # 3. Cascaded AC-coupling high-pass (includes ~367 Hz Hitachi coil pole!) + eddy-current shielding
-    f_hp1 = rng.uniform(35.0, 390.0)
+    # 3. Cascaded AC-coupling high-pass (includes ~367..520 Hz fast RC poles!) + eddy-current shielding
+    f_hp1 = rng.uniform(30.0, 520.0)
     f_hp2 = rng.uniform(8.0, 65.0)
     H_ac = (1j * f_safe / (f_hp1 + 1j * f_safe)) * (1j * f_safe / (f_hp2 + 1j * f_safe))
     if rng.random() < 0.25:
