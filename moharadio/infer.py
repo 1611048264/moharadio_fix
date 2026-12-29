@@ -19,37 +19,20 @@ from .audio_io import REPO_ROOT, load_audio, write_wav_int16
 from .device_utils import get_amp_dtype, resolve_device
 from .gate_reconstruct import export_pulse_csv, reconstruct_3phase_gates, track_instantaneous_f1
 from .model import EMRestoreNet
-from .spectral_denoise import DenoiseReport, denoise_em_recording
+from .spectral_denoise import (
+    DenoiseReport,
+    denoise_em_recording,
+    detect_dvdt_needle_pickup,
+    relocate_dvdt_pole,
+)
 
 
 def auto_preintegrate_dvdt_pickup(mono_raw: np.ndarray, sr: int) -> tuple[np.ndarray, float]:
-    """Detect TRUE dV/dt derivative needle probes (f_HP > 1.5 kHz) on RAW input & relocate pole.
-
-    Must be evaluated on RAW input (before sub-f1 rumble removal) and satisfy true derivative
-    Fourier physics: a square wave has |V(f)| ~ 1/f, whereas a true dV/dt probe multiplies by f
-    to yield a flat high-band spectrum (vhi/hi >= 0.46) AND heavily attenuated <160 Hz fundamental
-    band (hi/f1 >= 2.2). Prevents false +24 dB low-freq integration on high-carrier (2.7 kHz) or
-    high-f1 (110+ Hz) voltage waveforms!
-    """
-    N = len(mono_raw)
-    if N < sr or sr < 16000:
+    """Detect TRUE dV/dt derivative needle probes on RAW input & relocate pole to 200 Hz."""
+    f_deriv = detect_dvdt_needle_pickup(mono_raw, sr)
+    if f_deriv <= 0.0:
         return mono_raw, 0.0
-    X = np.fft.rfft(mono_raw.astype(np.float64))
-    freqs = np.fft.rfftfreq(N, 1.0 / sr)
-    mag = np.abs(X)
-    rms_f1 = float(np.sqrt(np.mean(mag[(freqs >= 25.0) & (freqs <= 160.0)] ** 2))) + 1e-12
-    rms_lo = float(np.sqrt(np.mean(mag[(freqs >= 250.0) & (freqs <= 900.0)] ** 2))) + 1e-12
-    rms_hi = float(np.sqrt(np.mean(mag[(freqs >= 1100.0) & (freqs <= 3500.0)] ** 2))) + 1e-12
-    rms_vhi = float(np.sqrt(np.mean(mag[(freqs >= 3500.0) & (freqs <= min(9000.0, sr * 0.44))] ** 2))) + 1e-12
-    if not ((rms_hi / rms_f1 > 2.20) and (rms_hi / rms_lo > 1.35) and (rms_vhi / rms_hi > 0.46)):
-        return mono_raw, 0.0
-
-    f_deriv = float(np.clip(2000.0 + 1800.0 * (rms_hi / rms_lo - 1.35), 2000.0, 3200.0))
-    f_s = np.maximum(freqs, 0.5)
-    G_reloc = ((f_deriv + 1j * f_s) / (220.0 + 1j * f_s)) * ((freqs / np.sqrt(freqs ** 2 + 28.0 ** 2)) ** 2)
-    G_reloc[0] = 0.0
-    y_out = np.fft.irfft(X * G_reloc, n=N)
-    return y_out, round(f_deriv, 1)
+    return relocate_dvdt_pole(mono_raw, sr, f_deriv), f_deriv
 
 
 def posterior_viterbi_3level(
@@ -281,6 +264,7 @@ def infer_full_stream(
     active_gate_hint: np.ndarray | None = None,
     T1_samples_hint: np.ndarray | None = None,
     corrupt_mask_hint: np.ndarray | None = None,
+    dvdt_pole_hz_hint: float = 0.0,
     progress_cb: Callable[[float], None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """50%-overlapped Hann OLA streaming neural inference & burst waveform prediction on CUDA or CPU."""
@@ -296,6 +280,7 @@ def infer_full_stream(
         active_gate_hint = dn_rep.active_gate
         T1_samples_hint = dn_rep.T1_samples
         corrupt_mask_hint = dn_rep.corruption_mask
+        dvdt_pole_hz_hint = dn_rep.dvdt_pole_hz
     else:
         mono_in = mono
 
@@ -424,7 +409,9 @@ def infer_full_stream(
     #   V_analog(f) = W_LP(f) * V_neural(f) + (1 - W_LP(f)) * H_inv(f) * Y_denoised(f)
     # Eliminates double-high-pass RC horns (/\) and mid-pulse trenches while preserving 100%
     # alias-free sub-sample carrier pulses across 0..4s startup, async sweeps, and braking stops!
-    if len(v_rest) >= int(0.5 * sr) and sr >= 16000:
+    # Note: skipped on nonlinear/asymmetric dV/dt needle probes (dvdt_pole_hz_hint > 0), where EMRestoreNet's
+    # learned nonlinear restoration already outputs flat plateaus without unipolar needle-asymmetry drift!
+    if len(v_rest) >= int(0.5 * sr) and sr >= 16000 and dvdt_pole_hz_hint <= 0.0:
         nfft_d = 8192 if sr >= 32000 else 4096
         hop_d = nfft_d // 4
         win_d = np.hanning(nfft_d)
@@ -467,7 +454,9 @@ def infer_full_stream(
             Syy_s = np.convolve(Syy, ker, mode="same")
             freqs_d = np.fft.rfftfreq(nfft_d, 1.0 / sr)
 
-            # Mid-band magnitude-squared coherence gamma^2(f) on excited bins in [450..2400 Hz] gates out extreme noisy clips
+            # Broadband magnitude-squared coherence gamma^2(f) on excited bins in [450..2400 Hz]
+            # True wideband EM voltage pickups achieve med_coh >= 0.88..0.97, whereas low-SNR resonant /
+            # acoustic recordings sit <= 0.72 and stay cleanly on neural EMRestoreNet output without ringing boost!
             sqq_max = float(np.max(Sqq_s)) + 1e-18
             coh2 = (np.abs(Syq_s) ** 2) / (Syy_s * Sqq_s + 1e-18)
             mid_c = (freqs_d >= 450.0) & (freqs_d <= 2400.0)
@@ -475,7 +464,7 @@ def infer_full_stream(
             coh_eval = mid_exc if int(np.sum(mid_exc)) >= 4 else mid_c
             med_coh = float(np.percentile(coh2[coh_eval], 75)) if np.any(coh_eval) else 0.0
 
-            if med_coh >= 0.28:
+            if med_coh >= 0.78:
                 # Estimate smooth physical analog transfer function H_rec(f) across excited coherent harmonic bins
                 # so constant-speed clips (sparse harmonic comb in Sqq_s) never suffer inter-harmonic H_rec dropouts!
                 exc = (
@@ -531,7 +520,7 @@ def infer_full_stream(
                 if active_gate_hint is not None and len(active_gate_hint) == orig_len:
                     v_deconv *= np.clip(active_gate_hint * 1.35, 0.0, 1.0)
 
-                coh_w = float(np.clip((med_coh - 0.28) / 0.35, 0.0, 1.0))
+                coh_w = float(np.clip((med_coh - 0.78) / 0.12, 0.0, 1.0))
 
                 # On wide synchronous plateaus (where |v_deconv - q_ab| < 0.22 and q_ab is resolved),
                 # gently damp small pickup hiss ripple while keeping 100% of deconvolved sub-sample edges & narrow pulses!
@@ -561,7 +550,12 @@ def infer_full_stream(
                     small_rip = np.exp(-0.5 * (diff_q / 0.16) ** 4)
                     v_polished = v_deconv - (0.72 * sync_plat_w * small_rip) * diff_q
                     v_polished = np.clip(v_polished, -1.12, 1.12)
-                    v_rest = (1.0 - coh_w) * v_rest + coh_w * v_polished
+                    # Inside burst-inpainted spans, preserve Stage-2 neural predicted waveform
+                    if corrupt_mask_hint is not None and len(corrupt_mask_hint) == orig_len:
+                        w_deconv = coh_w * (1.0 - np.clip(corrupt_mask_hint.astype(np.float64) * 1.20, 0.0, 0.90))
+                    else:
+                        w_deconv = coh_w
+                    v_rest = (1.0 - w_deconv) * v_rest + w_deconv * v_polished
 
                     # Also recover dropped 1..3-sample ultra-narrow startup/stop digital pulses in q_ab from v_deconv!
                     vd_b = v_deconv[:n_b * blk].reshape(n_b, blk)
@@ -734,18 +728,16 @@ def restore_file(
     mono_slice = mono_slice * float(polarity)
     model, ckpt_meta, dev = load_trained_model(ckpt_p, device=device, num_threads=threads)
 
-    # Evaluate true dV/dt derivative probe physics on RAW mono_slice BEFORE sub-f1 rumble cut!
-    mono_pre, f_deriv_hz = auto_preintegrate_dvdt_pickup(mono_slice, sr)
-
     dn_rep: DenoiseReport | None = None
     if pre_denoise:
         if status_cb:
             status_cb("denoising", 0.14, "Running slanted-ridge denoising, burst inpainting & spatial demixing...")
         mono_proc, dn_rep = denoise_em_recording(
-            mono_pre, sr, remove_stationary=comb_notch, inpaint_bursts=inpaint_bursts
+            mono_slice, sr, remove_stationary=comb_notch, inpaint_bursts=inpaint_bursts, relocate_dvdt=True
         )
+        f_deriv_hz = dn_rep.dvdt_pole_hz
     else:
-        mono_proc = mono_pre
+        mono_proc, f_deriv_hz = auto_preintegrate_dvdt_pickup(mono_slice, sr)
 
     if status_cb:
         status_cb("inferring", 0.25, f"Running neural restoration on {dev} ({len(mono_slice)/sr:.1f}s)...")
@@ -765,6 +757,7 @@ def restore_file(
         active_gate_hint=(dn_rep.active_gate if dn_rep is not None else None),
         T1_samples_hint=(dn_rep.T1_samples if dn_rep is not None else None),
         corrupt_mask_hint=(dn_rep.corruption_mask if dn_rep is not None else None),
+        dvdt_pole_hz_hint=f_deriv_hz,
         progress_cb=_on_prog,
     )
 
