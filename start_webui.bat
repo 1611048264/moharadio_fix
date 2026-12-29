@@ -1,10 +1,24 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-where py >nul 2>nul
-if %ERRORLEVEL% EQU 0 (
-    py -3.12 "%~dp0cli.py" webui --host 0.0.0.0 --port 7860 --open-browser %*
+
+set "PY_CMD="
+if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PY_CMD=%~dp0.venv\Scripts\python.exe"
 ) else (
-    python "%~dp0cli.py" webui --host 0.0.0.0 --port 7860 --open-browser %*
+    py -3.12 -V >nul 2>nul
+    if not errorlevel 1 (
+        set "PY_CMD=py -3.12"
+    ) else (
+        py -3 -V >nul 2>nul
+        if not errorlevel 1 (
+            set "PY_CMD=py -3"
+        ) else (
+            set "PY_CMD=python"
+        )
+    )
 )
-if %ERRORLEVEL% NEQ 0 pause
+
+echo Using Python: %PY_CMD%
+%PY_CMD% "%~dp0cli.py" webui --host 0.0.0.0 --port 7860 --open-browser %*
+if errorlevel 1 pause

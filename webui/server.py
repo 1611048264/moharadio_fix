@@ -566,7 +566,7 @@ def main(argv: list[str] | None = None) -> int:
     hw = get_hardware_info()
     url_local = f"http://127.0.0.1:{args.port}"
     print("=" * 68)
-    print(f"  MohaRadio Fix WebUI v{__version__} | Default Device: {hw['default_device']} ({hw['device_name']})")
+    print(f"  MohaRadio Fix WebUI v{moharadio.__version__} | Default Device: {hw['default_device']} ({hw['device_name']})")
     print(f"  Local URL  : {url_local}")
     if args.host == "0.0.0.0":
         print(f"  Remote URL : http://<server-ip>:{args.port}")
