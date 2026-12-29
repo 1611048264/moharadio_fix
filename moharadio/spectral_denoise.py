@@ -661,6 +661,11 @@ def track_subsample_T1_and_demix_spatial(
 
     sos = signal.butter(2, min(80.0, sr * 0.1), "hp", fs=sr, output="sos")
     xh = signal.sosfiltfilt(sos, mono.astype(np.float64))
+    # High-band (>260 Hz) stream tests whether high-frequency switching pulses themselves are synchronous
+    # to T1/2! Prevents applying y(t +- T1/3) time-shift demixing to asynchronous carrier PWM (which would
+    # inject +-120 deg ghost carrier echoes at mismatched triangle phases!).
+    sos_hb = signal.butter(2, min(260.0, sr * 0.22), "hp", fs=sr, output="sos")
+    xh_hb = signal.sosfiltfilt(sos_hb, mono.astype(np.float64))
 
     hop = max(256, int(0.025 * sr))
     win_l = max(1024, int(0.085 * sr))
@@ -701,9 +706,20 @@ def track_subsample_T1_and_demix_spatial(
             L_half = pk + delta
         else:
             L_half = float(pk)
+
+        # Verify high-band (>260 Hz) synchronous half-wave antisymmetry at pk so async carrier frames get conf < 0.35!
+        whb = xh_hb[c - win_l // 2:c + win_l // 2]
+        ehb = float(np.dot(whb, whb))
+        if ehb > 1e-12 and pk + 32 < win_l:
+            m_hb = min(win_l - pk, max(64, 2 * pk))
+            c_hb = float(np.dot(whb[:m_hb], -whb[pk:pk + m_hb]) / (math.sqrt(float(np.dot(whb[:m_hb], whb[:m_hb])) * float(np.dot(whb[pk:pk + m_hb], whb[pk:pk + m_hb]))) + 1e-12))
+            sync_conf = min(1.0, max(0.0, min(mx, c_hb)))
+        else:
+            sync_conf = min(1.0, mx)
+
         centers.append(c)
         T1_list.append(2.0 * L_half)
-        conf_list.append(min(1.0, mx))
+        conf_list.append(sync_conf)
 
     if len(centers) < 4:
         return mono.copy(), 0.0, np.zeros(N), np.zeros(N)
@@ -1038,10 +1054,14 @@ def track_slanted_f1_and_denoise_stft(
     gain_wiener = np.ones_like(mag2)
     snr_gain_db = 0.0
     if ridge_wiener and T >= 10:
-        if sw_min < 0.28 * sw_p90 and int(np.sum(act_frame < 0.20)) >= 4:
-            noise_psd = np.median(mag2[act_frame < 0.20] ** 2, axis=0) * 1.45
+        if sw_min < 0.12 * sw_p90 and int(np.sum(act_frame < 0.20)) >= 4:
+            noise_psd = np.median(mag2[act_frame < 0.20] ** 2, axis=0) * 1.35
         else:
-            noise_psd = (np.percentile(mag2, 10, axis=0) ** 2) * 0.85
+            # When recording has NO idle silence, per-bin temporal percentile captures active startup/stop carriers
+            # and gates them out! Smooth across 45 frequency bins (~520 Hz) to estimate true inter-ridge noise floor!
+            q10_mag = np.percentile(mag2, 10, axis=0).astype(np.float32)
+            noise_floor_mag = ndimage.median_filter(q10_mag, size=45)
+            noise_psd = (np.minimum(q10_mag, noise_floor_mag) ** 2) * 0.80
 
         p2 = mag2 ** 2
         pp = np.pad(p2, ((1, 1), (1, 1)), mode="edge")

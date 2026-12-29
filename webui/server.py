@@ -18,6 +18,7 @@ import numpy as np
 import torch
 from aiohttp import web
 
+from moharadio import __version__
 from moharadio.audio_io import REPO_ROOT
 from moharadio.device_utils import get_hardware_info
 from moharadio.infer import restore_file
@@ -234,6 +235,7 @@ async def handle_index(_req: web.Request) -> web.StreamResponse:
 
 async def handle_system(_req: web.Request) -> web.Response:
     return web.json_response({
+        "version": __version__,
         "hardware": get_hardware_info(),
         "checkpoints": list_checkpoints(),
         "sessions": list_sessions(),
@@ -412,7 +414,7 @@ async def handle_session_file(req: web.Request) -> web.StreamResponse:
     fpath = (d / fname).resolve()
     if not str(fpath).startswith(str(d)) or not fpath.is_file():
         raise web.HTTPNotFound()
-    headers = {}
+    headers = {"Cache-Control": "no-cache, must-revalidate"}
     if req.query.get("download") == "1":
         headers["Content-Disposition"] = f'attachment; filename="{fpath.name}"'
     return web.FileResponse(fpath, headers=headers)
@@ -534,7 +536,7 @@ def main(argv: list[str] | None = None) -> int:
     hw = get_hardware_info()
     url_local = f"http://127.0.0.1:{args.port}"
     print("=" * 68)
-    print(f"  MohaRadio Fix WebUI v4.0 | Default Device: {hw['default_device']} ({hw['device_name']})")
+    print(f"  MohaRadio Fix WebUI v{__version__} | Default Device: {hw['default_device']} ({hw['device_name']})")
     print(f"  Local URL  : {url_local}")
     if args.host == "0.0.0.0":
         print(f"  Remote URL : http://<server-ip>:{args.port}")

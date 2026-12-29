@@ -290,7 +290,7 @@
   <div class="brand">
     <div class="brand-dot"></div>
     <div>
-      <h1>MohaRadio Fix V4</h1>
+      <h1 id="appTitle">MohaRadio Fix V4.2</h1>
       <span>牵引 VVVF 电磁录音连续斜线去噪 · 偶发污染波形预测 · 远程 CUDA 工作站</span>
     </div>
   </div>
@@ -544,8 +544,11 @@ fi.addEventListener('change', () => {
 });
 
 async function refreshSystem(autoSelectFirst = false) {
-  const res = await fetch('/api/system');
+  const res = await fetch('/api/system?t=' + Date.now());
   sysData = await res.json();
+  if (sysData.version) {
+    document.getElementById('appTitle').textContent = 'MohaRadio Fix V' + sysData.version;
+  }
   const hw = sysData.hardware;
   const badge = document.getElementById('hwBadge');
   if (hw.cuda_available) {
@@ -655,9 +658,10 @@ async function loadSession(s) {
   renderDownloads(s);
 
   const diagCard = document.getElementById('diagCard');
+  const verTag = encodeURIComponent(s.mtime || Date.now());
   if (s.files.diagnostic_png) {
     diagCard.style.display = 'block';
-    document.getElementById('diagImg').src = `/api/session/${encodeURIComponent(s.session_id)}/file/${encodeURIComponent(s.files.diagnostic_png)}`;
+    document.getElementById('diagImg').src = `/api/session/${encodeURIComponent(s.session_id)}/file/${encodeURIComponent(s.files.diagnostic_png)}?v=${verTag}`;
   } else {
     diagCard.style.display = 'none';
   }
@@ -702,7 +706,8 @@ function updateAudioSource(preserveTime) {
   if (!fn) return;
   const oldT = player.currentTime || 0;
   const wasPlaying = !player.paused;
-  player.src = `/api/session/${encodeURIComponent(curSession.session_id)}/file/${encodeURIComponent(fn)}`;
+  const verTag = encodeURIComponent(curSession.mtime || Date.now());
+  player.src = `/api/session/${encodeURIComponent(curSession.session_id)}/file/${encodeURIComponent(fn)}?v=${verTag}`;
   if (preserveTime) {
     player.addEventListener('loadedmetadata', function once() {
       player.removeEventListener('loadedmetadata', once);
