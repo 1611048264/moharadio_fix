@@ -793,7 +793,15 @@ def track_subsample_T1_and_demix_spatial(
 
     T1_arr = np.array(T1_list, dtype=np.float64)
     conf_arr = np.array(conf_list, dtype=np.float64)
-    good = (conf_arr >= 0.48) & (T1_arr > 0)
+    # Require sustained high-band synchronous lock (>= 4 consecutive windows at conf >= 0.58)
+    # so asynchronous carrier sweeps momentarily crossing integer fc/f1 ratios (e.g. 12..14.6s, 105.3..107s)
+    # NEVER trigger transient y(t +- T1/3) comb-filter warble!
+    if len(conf_arr) >= 4:
+        sustained_sync = ndimage.binary_opening(
+            conf_arr >= 0.58, structure=np.ones(min(len(conf_arr), 4), dtype=bool)
+        )
+        conf_arr = np.where(sustained_sync, conf_arr, np.minimum(conf_arr, 0.42))
+    good = (conf_arr >= 0.58) & (T1_arr > 0)
     if int(np.sum(good)) < 4:
         idx_all = np.arange(N)
         return mono.copy(), 0.0, np.interp(idx_all, centers, T1_arr), np.interp(idx_all, centers, conf_arr)
@@ -845,7 +853,7 @@ def track_subsample_T1_and_demix_spatial(
         return mono.copy(), 0.0, T1_samps, p_conf
 
     pr = np.deg2rad(best_psi)
-    blend = np.clip((p_conf - 0.45) / 0.18, 0.0, 1.0)
+    blend = np.clip((p_conf - 0.58) / 0.14, 0.0, 1.0)
     blend[~valid] = 0.0
     y_rot = np.cos(pr) * x64 - (np.sin(pr) / np.sqrt(3.0)) * y_diff
     y_out = (1.0 - blend) * x64 + blend * y_rot

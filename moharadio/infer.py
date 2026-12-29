@@ -15,6 +15,7 @@ from scipy import ndimage, signal
 import torch
 import torch.nn.functional as F
 
+from . import __version__
 from .audio_io import REPO_ROOT, load_audio, write_wav_int16
 from .device_utils import get_amp_dtype, resolve_device
 from .gate_reconstruct import export_pulse_csv, reconstruct_3phase_gates, track_instantaneous_f1
@@ -823,6 +824,7 @@ def restore_file(
     dt = time.perf_counter() - t0
     dur_s = len(mono_slice) / sr
     report = {
+        "moharadio_version": __version__,
         "prefix": pref,
         "input_file": str(in_path),
         "out_dir": str(out_p),

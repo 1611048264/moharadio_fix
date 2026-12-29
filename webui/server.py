@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import pathlib
@@ -18,10 +19,13 @@ import numpy as np
 import torch
 from aiohttp import web
 
-from moharadio import __version__
+import moharadio
+import moharadio.gate_reconstruct
+import moharadio.infer
+import moharadio.model
+import moharadio.spectral_denoise
 from moharadio.audio_io import REPO_ROOT
 from moharadio.device_utils import get_hardware_info
-from moharadio.infer import restore_file
 from moharadio.train import run_training
 
 WEBUI_DIR = pathlib.Path(__file__).resolve().parent
@@ -29,6 +33,30 @@ STATIC_DIR = WEBUI_DIR / "static"
 OUTPUTS_DIR = REPO_ROOT / "outputs"
 UPLOADS_DIR = REPO_ROOT / ".cache" / "uploads"
 CKPT_DIR = REPO_ROOT / "checkpoints"
+
+_LAST_PKG_MTIME = 0.0
+_RELOAD_LOCK = threading.Lock()
+
+
+def _get_live_moharadio_version() -> str:
+    """Auto-reload moharadio algorithms whenever `git pull` updates .py files on disk."""
+    global _LAST_PKG_MTIME
+    pkg_dir = REPO_ROOT / "moharadio"
+    cur_mtime = max((p.stat().st_mtime for p in pkg_dir.glob("*.py")), default=0.0)
+    with _RELOAD_LOCK:
+        if _LAST_PKG_MTIME == 0.0:
+            _LAST_PKG_MTIME = cur_mtime
+        elif cur_mtime > _LAST_PKG_MTIME:
+            for mod in (
+                moharadio.spectral_denoise,
+                moharadio.gate_reconstruct,
+                moharadio.model,
+                moharadio.infer,
+                moharadio,
+            ):
+                importlib.reload(mod)
+            _LAST_PKG_MTIME = cur_mtime
+    return moharadio.__version__
 
 
 def _safe_name(s: str) -> str:
@@ -234,8 +262,9 @@ async def handle_index(_req: web.Request) -> web.StreamResponse:
 
 
 async def handle_system(_req: web.Request) -> web.Response:
+    ver = _get_live_moharadio_version()
     return web.json_response({
-        "version": __version__,
+        "version": ver,
         "hardware": get_hardware_info(),
         "checkpoints": list_checkpoints(),
         "sessions": list_sessions(),
@@ -315,7 +344,8 @@ async def handle_restore(req: web.Request) -> web.Response:
             })
 
         try:
-            rep = restore_file(
+            ver = _get_live_moharadio_version()
+            rep = moharadio.infer.restore_file(
                 input_path=upload_path,
                 out_dir=out_dir,
                 prefix=pref,
@@ -333,7 +363,7 @@ async def handle_restore(req: web.Request) -> web.Response:
             STATE.restore_jobs[job_id].update({
                 "status": "done",
                 "progress": 1.0,
-                "message": f"Done in {rep['elapsed_s']}s ({rep['realtime_speedup']}x real-time on {rep['device_used']})",
+                "message": f"[V{ver}] Done in {rep['elapsed_s']}s ({rep['realtime_speedup']}x real-time on {rep['device_used']})",
                 "report": rep,
             })
         except Exception as exc:
