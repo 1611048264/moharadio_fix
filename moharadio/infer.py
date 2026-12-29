@@ -217,7 +217,11 @@ def load_trained_model(
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     base_ch = int(ckpt.get("base_ch", 28))
     model = EMRestoreNet(base_ch=base_ch)
-    model.load_state_dict(ckpt["model_state"])
+    cur_sd = model.state_dict()
+    prev_sd = ckpt.get("model_state", {})
+    matched = {k: v for k, v in prev_sd.items() if k in cur_sd and cur_sd[k].shape == v.shape}
+    cur_sd.update(matched)
+    model.load_state_dict(cur_sd)
     model.to(dev)
     model.eval()
     return model, ckpt, dev
@@ -233,11 +237,13 @@ def infer_full_stream(
     batch_size: int | None = None,
     switch_penalty: float = 0.42,
     pre_denoise: bool = True,
+    inpaint_bursts: bool = True,
     active_gate_hint: np.ndarray | None = None,
     T1_samples_hint: np.ndarray | None = None,
+    corrupt_mask_hint: np.ndarray | None = None,
     progress_cb: Callable[[float], None] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """50%-overlapped Hann OLA streaming neural inference on CUDA (with AMP) or CPU."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """50%-overlapped Hann OLA streaming neural inference & burst waveform prediction on CUDA or CPU."""
     model.eval()
     dev = device if device is not None else next(model.parameters()).device
     use_amp, amp_dtype = get_amp_dtype(dev)
@@ -246,9 +252,10 @@ def infer_full_stream(
 
     orig_len = len(mono)
     if pre_denoise and active_gate_hint is None:
-        mono_in, dn_rep = denoise_em_recording(mono, sr)
+        mono_in, dn_rep = denoise_em_recording(mono, sr, inpaint_bursts=inpaint_bursts)
         active_gate_hint = dn_rep.active_gate
         T1_samples_hint = dn_rep.T1_samples
+        corrupt_mask_hint = dn_rep.corruption_mask
     else:
         mono_in = mono
 
@@ -258,9 +265,11 @@ def infer_full_stream(
         t_48k = np.linspace(0.0, 1.0, n_48k, endpoint=False)
         sig = np.interp(t_48k, t_orig, mono_in).astype(np.float32)
         act_48k = np.interp(t_48k, t_orig, active_gate_hint) if active_gate_hint is not None else None
+        corr_48k = np.interp(t_48k, t_orig, corrupt_mask_hint).astype(np.float32) if corrupt_mask_hint is not None else None
     else:
         sig = mono_in.astype(np.float32)
         act_48k = active_gate_hint
+        corr_48k = corrupt_mask_hint.astype(np.float32) if corrupt_mask_hint is not None else None
 
     total = len(sig)
     if act_48k is not None and np.any(act_48k > 0.40):
@@ -268,17 +277,19 @@ def infer_full_stream(
     else:
         ref_val = float(np.percentile(np.abs(sig), 98.5))
     if ref_val < 1e-6:
-        return np.zeros(orig_len), np.zeros(orig_len, dtype=np.int8), np.zeros((orig_len, 3))
+        return np.zeros(orig_len), np.zeros(orig_len, dtype=np.int8), np.zeros((orig_len, 3)), np.zeros(orig_len, dtype=np.float32)
 
     clen = ((int(round(chunk_sec * 48000)) + 127) // 128) * 128
     hop = clen // 2
     win = np.hanning(clen)
 
     padded = np.pad(sig, (hop, clen), mode="reflect")
+    padded_corr = np.pad(corr_48k, (hop, clen), mode="constant", constant_values=0.0) if corr_48k is not None else None
     starts = [i0 for i0 in range(0, total + hop, hop) if i0 + clen <= len(padded)]
 
     v_acc = np.zeros(len(padded), dtype=np.float64)
     f_acc = np.zeros(len(padded), dtype=np.float64)
+    c_acc = np.zeros(len(padded), dtype=np.float64)
     p_acc = np.zeros((len(padded), 3), dtype=np.float64)
     w_acc = np.zeros(len(padded), dtype=np.float64)
 
@@ -288,17 +299,23 @@ def infer_full_stream(
         x_np = np.stack([padded[i0:i0 + clen] for i0 in sub], axis=0)
         x_bat = torch.from_numpy(x_np).to(dev, non_blocking=(dev.type == "cuda"))
         r_bat = torch.full((len(sub),), ref_val, dtype=torch.float32, device=dev)
-
+        # Note: if Stage-1 spectral_denoise already pre-inpainted corrupt_mask_hint spans,
+        # sig ALREADY contains clean reconstructed EM waveform there — do NOT force skip suppression
+        # via corrupt_hint (let model's internal corrupt_detector gate only remaining uncleaned anomalies!).
         with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype, enabled=use_amp):
-            logits, v_ana, v_f1 = model(x_bat, r_bat)
+            logits, v_ana, v_f1, _v_f1c, corr_lg = model(
+                x_bat, r_bat, corrupt_hint=None, return_aux=True, enable_inpaint=inpaint_bursts
+            )
 
         probs = F.softmax(logits.float(), dim=1).cpu().numpy()
         v_np = v_ana.float().cpu().numpy()
         vf_np = v_f1.float().cpu().numpy()
+        cp_np = torch.sigmoid(corr_lg.float()).cpu().numpy()
 
         for k, i0 in enumerate(sub):
             v_acc[i0:i0 + clen] += v_np[k] * win
             f_acc[i0:i0 + clen] += vf_np[k] * win
+            c_acc[i0:i0 + clen] += cp_np[k] * win
             p_acc[i0:i0 + clen, :] += probs[k].T * win[:, None]
             w_acc[i0:i0 + clen] += win
 
@@ -309,6 +326,7 @@ def infer_full_stream(
     denom = np.maximum(w_acc[sl], 1e-8)
     v_rest = v_acc[sl] / denom
     f1_rest = f_acc[sl] / denom
+    c_rest = c_acc[sl] / denom
     p_rest = np.clip(p_acc[sl] / denom[:, None], 1e-7, 1.0)
     p_rest /= np.sum(p_rest, axis=1, keepdims=True)
 
@@ -317,6 +335,7 @@ def infer_full_stream(
         t_orig = np.linspace(0.0, 1.0, orig_len, endpoint=False)
         v_rest = np.interp(t_orig, t_48k, v_rest)
         f1_rest = np.interp(t_orig, t_48k, f1_rest)
+        c_rest = np.interp(t_orig, t_48k, c_rest)
         p_orig = np.zeros((orig_len, 3), dtype=np.float64)
         for c in range(3):
             p_orig[:, c] = np.interp(t_orig, t_48k, p_rest[:, c])
@@ -329,6 +348,7 @@ def infer_full_stream(
             p_rest[deep_idle, 2] *= 0.05
             p_rest[deep_idle, 1] = 1.0 - (p_rest[deep_idle, 0] + p_rest[deep_idle, 2])
             v_rest[deep_idle] *= 0.05
+            c_rest[deep_idle] = 0.0
 
     v_rest, q_ab, _ = suppress_phase_c_echo_crosstalk(
         mono_in, v_rest, p_rest, f1_rest, T1_samples_hint, sr, switch_penalty
@@ -341,7 +361,7 @@ def infer_full_stream(
         act_env = np.convolve((np.abs(q_ab) > 0).astype(np.float64), np.ones(k_lp) / k_lp, mode="same")
         v_rest = v_rest - np.clip(act_env * 2.5, 0.0, 0.88) * base_drift
 
-    return v_rest, q_ab, p_rest
+    return v_rest, q_ab, p_rest, c_rest.astype(np.float32)
 
 
 def save_ai_diagnostic_plot(
@@ -371,6 +391,9 @@ def save_ai_diagnostic_plot(
     if len(act_idx) < sr // 10:
         act_idx = np.arange(len(raw_mono))
     q_centers = [int(act_idx[int(p * (len(act_idx) - 1))]) for p in (0.14, 0.48, 0.80)]
+    if dn_rep is not None and dn_rep.inpainted_spans:
+        s0_t, s1_t = dn_rep.inpainted_spans[0]
+        q_centers[1] = int(np.clip(round(0.5 * (s0_t + s1_t) * sr), 0, len(raw_mono) - 1))
 
     fig = plt.figure(figsize=(14.4, 12.4), dpi=140)
     gs = fig.add_gridspec(5, 1, height_ratios=[1.35, 1.0, 1.0, 1.0, 1.05])
@@ -393,9 +416,14 @@ def save_ai_diagnostic_plot(
             parts.append(f"Demix {dn_rep.spatial_psi_deg:+.1f}°")
         if dn_rep.snr_gain_db > 0.2:
             parts.append(f"Wiener +{dn_rep.snr_gain_db:.1f}dB")
+        if dn_rep.inpainted_burst_pct > 0.001:
+            parts.append(f"Burst-Inpaint {dn_rep.inpainted_burst_pct:.2f}% ({len(dn_rep.inpainted_spans)} spans)")
         if parts:
             note = " (" + " | ".join(parts) + ")"
-    ax0.set_title(f"Slanted-Ridge Denoised EM Spectrogram{note}", fontsize=10.5, fontweight="bold")
+    ax0.set_title(f"Slanted-Ridge Denoised & Inpainted EM Spectrogram{note}", fontsize=10.5, fontweight="bold")
+    if dn_rep is not None and dn_rep.inpainted_spans:
+        for sp0, sp1 in dn_rep.inpainted_spans:
+            ax0.axvspan(sp0, sp1, color="#fbbc04", alpha=0.22, lw=0.8)
 
     for idx_p, c_samp in enumerate(q_centers):
         ax = fig.add_subplot(gs[idx_p + 1, 0])
@@ -404,9 +432,15 @@ def save_ai_diagnostic_plot(
         i1 = min(len(raw_mono), i0 + int(win_s * sr))
         tm = np.arange(i1 - i0) / sr * 1000.0
         cn = clean_mono[i0:i1] / (np.percentile(np.abs(clean_mono[i0:i1]), 97) + 1e-9)
-        ax.plot(tm, cn, color="#9aa0a6", lw=0.95, alpha=0.72, label="Denoised Input")
-        ax.plot(tm, v_rest[i0:i1], color="#1a73e8", lw=1.25, label="AI V3 Analog Line")
-        ax.step(tm, q_ab[i0:i1], where="mid", color="#d93025", lw=1.35, alpha=0.92, label="AI V3 Digital V_ab")
+        ax.plot(tm, cn, color="#9aa0a6", lw=0.95, alpha=0.72, label="Denoised/Inpainted Input")
+        ax.plot(tm, v_rest[i0:i1], color="#1a73e8", lw=1.25, label="AI V4 Analog Line")
+        ax.step(tm, q_ab[i0:i1], where="mid", color="#d93025", lw=1.35, alpha=0.92, label="AI V4 Digital V_ab")
+        if dn_rep is not None and dn_rep.inpainted_spans:
+            w_t0, w_t1 = i0 / sr, i1 / sr
+            for sp0, sp1 in dn_rep.inpainted_spans:
+                ov0, ov1 = max(w_t0, sp0), min(w_t1, sp1)
+                if ov1 > ov0:
+                    ax.axvspan((ov0 - w_t0) * 1000.0, (ov1 - w_t0) * 1000.0, color="#fbbc04", alpha=0.18, label="Predicted Burst Zone")
         ax.axhline(0, color="#dadce0", lw=0.6)
         ax.set_ylim(-1.45, 1.45)
         duty = float(np.mean(np.abs(q_ab[i0:i1]) > 0) * 100.0)
@@ -452,6 +486,7 @@ def restore_file(
     switch_penalty: float = 0.42,
     pre_denoise: bool = True,
     comb_notch: bool = True,
+    inpaint_bursts: bool = True,
     export_csv: bool = True,
     export_3phase: bool = True,
     export_plot: bool = True,
@@ -476,8 +511,10 @@ def restore_file(
     dn_rep: DenoiseReport | None = None
     if pre_denoise:
         if status_cb:
-            status_cb("denoising", 0.14, "Running slanted-ridge time-frequency denoising & spatial demixing...")
-        mono_clean, dn_rep = denoise_em_recording(mono_slice, sr, remove_stationary=comb_notch)
+            status_cb("denoising", 0.14, "Running slanted-ridge denoising, burst inpainting & spatial demixing...")
+        mono_clean, dn_rep = denoise_em_recording(
+            mono_slice, sr, remove_stationary=comb_notch, inpaint_bursts=inpaint_bursts
+        )
     else:
         mono_clean = mono_slice
 
@@ -490,17 +527,34 @@ def restore_file(
         if status_cb:
             status_cb("inferring", 0.25 + 0.55 * p, f"Neural inference {int(p * 100)}% ({dev})...")
 
-    v_rest, q_ab, _ = infer_full_stream(
+    v_rest, q_ab, _, corr_prob = infer_full_stream(
         model,
         mono_proc,
         sr,
         device=dev,
         switch_penalty=switch_penalty,
         pre_denoise=False,
+        inpaint_bursts=inpaint_bursts,
         active_gate_hint=(dn_rep.active_gate if dn_rep is not None else None),
         T1_samples_hint=(dn_rep.T1_samples if dn_rep is not None else None),
+        corrupt_mask_hint=(dn_rep.corruption_mask if dn_rep is not None else None),
         progress_cb=_on_prog,
     )
+
+    # Combine Stage-1 spectral spans and Stage-2 neural skip-gated spans (>0.45 confidence)
+    merged_mask = (corr_prob >= 0.45) if inpaint_bursts else np.zeros(len(v_rest), dtype=bool)
+    if dn_rep is not None and dn_rep.corruption_mask is not None and inpaint_bursts:
+        merged_mask = merged_mask | (dn_rep.corruption_mask >= 0.35)
+    all_spans: list[list[float]] = []
+    if np.any(merged_mask):
+        m_idx = np.flatnonzero(merged_mask)
+        for run in np.split(m_idx, np.where(np.diff(m_idx) > int(0.008 * sr))[0] + 1):
+            if len(run) >= max(16, int(0.004 * sr)):
+                all_spans.append([round(int(run[0]) / sr, 4), round((int(run[-1]) + 1) / sr, 4)])
+    total_inpaint_pct = round(100.0 * float(np.mean(merged_mask)), 3)
+    if dn_rep is not None and all_spans and not dn_rep.inpainted_spans:
+        dn_rep.inpainted_spans = [(s[0], s[1]) for s in all_spans]
+        dn_rep.inpainted_burst_pct = total_inpaint_pct
 
     if status_cb:
         status_cb("exporting", 0.84, "Reconstructing 3-phase bridge gates & exporting WAV/CSV...")
@@ -561,6 +615,8 @@ def restore_file(
         "mechanical_rumble_removed_pct": dn_rep.rumble_removed_pct if dn_rep else 0.0,
         "spatial_demix_psi_deg": dn_rep.spatial_psi_deg if dn_rep else 0.0,
         "slanted_ridge_wiener_gain_db": dn_rep.snr_gain_db if dn_rep else 0.0,
+        "inpainted_burst_pct": total_inpaint_pct,
+        "inpainted_spans": all_spans,
         "dvdt_pole_relocated_hz": f_deriv_hz,
         "active_plateau_rmse": round(plat_rmse, 4),
         "switching_events": int(n_edges),
@@ -595,6 +651,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--no-denoise", action="store_true")
     ap.add_argument("--no-comb-notch", action="store_true")
+    ap.add_argument("--no-inpaint", action="store_true", help="Disable slanted-ridge burst waveform prediction")
     ap.add_argument("--no-csv", action="store_true")
     ap.add_argument("--no-3phase-wav", action="store_true")
     ap.add_argument("--no-plot", action="store_true")
@@ -626,6 +683,7 @@ def main(argv: list[str] | None = None) -> int:
         switch_penalty=args.switch_penalty,
         pre_denoise=(not args.no_denoise),
         comb_notch=(not args.no_comb_notch),
+        inpaint_bursts=(not args.no_inpaint),
         export_csv=(not args.no_csv),
         export_3phase=(not args.no_3phase_wav),
         export_plot=(not args.no_plot),

@@ -199,6 +199,8 @@ def list_sessions() -> list[dict]:
                 "mechanical_rumble_removed_pct": rep.get("mechanical_rumble_removed_pct", 0.0),
                 "spatial_demix_psi_deg": rep.get("spatial_demix_psi_deg", 0.0),
                 "slanted_ridge_wiener_gain_db": rep.get("slanted_ridge_wiener_gain_db", 0.0),
+                "inpainted_burst_pct": rep.get("inpainted_burst_pct", 0.0),
+                "inpainted_spans": rep.get("inpainted_spans", []),
                 "device_used": rep.get("device_used", "cpu"),
                 "files": {
                     "raw_wav": raw_f.name if raw_f.exists() else None,
@@ -289,6 +291,7 @@ async def handle_restore(req: web.Request) -> web.Response:
     t_end = float(t_end_str) if t_end_str else None
     pre_dn = params.get("pre_denoise", "true").lower() != "false"
     comb_n = params.get("comb_notch", "true").lower() != "false"
+    inp_b = params.get("inpaint_bursts", "true").lower() != "false"
 
     job_id = uuid.uuid4().hex[:12]
     STATE.restore_jobs[job_id] = {
@@ -322,6 +325,7 @@ async def handle_restore(req: web.Request) -> web.Response:
                 t_end=t_end,
                 pre_denoise=pre_dn,
                 comb_notch=comb_n,
+                inpaint_bursts=inp_b,
                 status_cb=_cb,
             )
             STATE.restore_jobs[job_id].update({
@@ -530,7 +534,7 @@ def main(argv: list[str] | None = None) -> int:
     hw = get_hardware_info()
     url_local = f"http://127.0.0.1:{args.port}"
     print("=" * 68)
-    print(f"  MohaRadio Fix WebUI v3.1 | Default Device: {hw['default_device']} ({hw['device_name']})")
+    print(f"  MohaRadio Fix WebUI v4.0 | Default Device: {hw['default_device']} ({hw['device_name']})")
     print(f"  Local URL  : {url_local}")
     if args.host == "0.0.0.0":
         print(f"  Remote URL : http://<server-ip>:{args.port}")

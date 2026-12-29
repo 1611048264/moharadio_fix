@@ -290,8 +290,8 @@
   <div class="brand">
     <div class="brand-dot"></div>
     <div>
-      <h1>MohaRadio Fix V3</h1>
-      <span>牵引 VVVF 电磁录音连续斜线去噪 · 神经网络波形还原 · 远程 CUDA 工作站</span>
+      <h1>MohaRadio Fix V4</h1>
+      <span>牵引 VVVF 电磁录音连续斜线去噪 · 偶发污染波形预测 · 远程 CUDA 工作站</span>
     </div>
   </div>
   <div class="tabs">
@@ -354,6 +354,7 @@
       </div>
       <div class="checks">
         <label><input type="checkbox" id="chkDenoise" checked /> 连续斜线预去噪 &amp; 空间偏角解混</label>
+        <label><input type="checkbox" id="chkInpaint" checked /> 频谱斜线引导偶发污染波形预测修补 (Burst Inpainting)</label>
         <label><input type="checkbox" id="chkComb" checked /> 滤除 SIV/工频定频横线</label>
       </div>
       <button class="btn-primary" id="btnRun" onclick="startRestore()">开始去噪与 AI 波形还原</button>
@@ -374,7 +375,7 @@
       <div class="metric-box"><div class="k">音频时长 / 采样率</div><div class="v" id="mDur">--</div></div>
       <div class="metric-box"><div class="k">有源平台 RMSE</div><div class="v" id="mRmse">--</div></div>
       <div class="metric-box"><div class="k">空间偏角解混 Δψ</div><div class="v" id="mPsi">--</div></div>
-      <div class="metric-box"><div class="k">低频轰鸣 / 电弧滤除</div><div class="v" id="mClean">--</div></div>
+      <div class="metric-box" style="cursor:pointer;" onclick="jumpToNextInpaintSpan()" title="点击跳转至偶发污染预测修补区间"><div class="k">斜线预测修补 (点击定位)</div><div class="v" id="mInpaint" style="color:var(--amber);">--</div></div>
       <div class="metric-box"><div class="k">开关跳变沿总数</div><div class="v" id="mEdges">--</div></div>
     </div>
 
@@ -478,12 +479,12 @@
 
   <div class="main-col">
     <div class="card">
-      <h2>实时收敛曲线（总损失 Loss &amp; 极端退化脉冲 F1）</h2>
+      <h2>实时收敛曲线（Amber: Loss · Green: Extreme F1 · Cyan: 偶发污染预测 BurstGap F1）</h2>
       <canvas id="trainCanvas" class="scope" style="height:260px; cursor:default;" width="1100" height="260"></canvas>
       <div style="max-height:300px; overflow-y:auto;">
         <table class="log-tbl">
           <thead>
-            <tr><th>Step</th><th>耗时 (s)</th><th>Device</th><th>Loss</th><th>Mild F1</th><th>Extreme F1</th><th>极性锁定</th><th>RMSE</th></tr>
+            <tr><th>Step</th><th>耗时 (s)</th><th>Device</th><th>Loss</th><th>Mild F1</th><th>Extreme F1</th><th>BurstGap F1</th><th>RMSE</th></tr>
           </thead>
           <tbody id="trainLogBody"></tbody>
         </table>
@@ -505,6 +506,19 @@ let isDragging = false;
 let dragStartX = 0;
 let dragStartT0 = 0;
 let trainPollTimer = null;
+let curInpaintIdx = 0;
+
+function jumpToNextInpaintSpan() {
+  if (!curSession || !curSession.inpainted_spans || !curSession.inpainted_spans.length) return;
+  const spans = curSession.inpainted_spans;
+  const sp = spans[curInpaintIdx % spans.length];
+  curInpaintIdx = (curInpaintIdx + 1) % spans.length;
+  const mid = 0.5 * (sp[0] + sp[1]);
+  const win = Math.max(0.06, Math.min(totalDur, (sp[1] - sp[0]) * 2.4));
+  viewT0 = Math.max(0, Math.min(totalDur - win, mid - 0.5 * win));
+  viewT1 = viewT0 + win;
+  fetchWaveform();
+}
 
 function switchTab(name, btn) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
@@ -578,6 +592,7 @@ async function startRestore() {
   fd.append('t_start', document.getElementById('inpT0').value);
   fd.append('t_end', document.getElementById('inpT1').value);
   fd.append('pre_denoise', document.getElementById('chkDenoise').checked ? 'true' : 'false');
+  fd.append('inpaint_bursts', document.getElementById('chkInpaint').checked ? 'true' : 'false');
   fd.append('comb_notch', document.getElementById('chkComb').checked ? 'true' : 'false');
 
   const btn = document.getElementById('btnRun');
@@ -625,8 +640,12 @@ async function loadSession(s) {
   document.getElementById('mDur').textContent = `${s.duration_s}s / ${(s.sample_rate_hz/1000).toFixed(1)}kHz`;
   document.getElementById('mRmse').textContent = s.active_plateau_rmse != null ? s.active_plateau_rmse : '--';
   document.getElementById('mPsi').textContent = `${s.spatial_demix_psi_deg >= 0 ? '+' : ''}${s.spatial_demix_psi_deg || 0}°`;
-  document.getElementById('mClean').textContent = `-${s.mechanical_rumble_removed_pct || 0}% / ${s.declicked_arcing_pct || 0}%`;
+  const spList = s.inpainted_spans || [];
+  document.getElementById('mInpaint').textContent = spList.length > 0
+    ? `${s.inpainted_burst_pct || 0}% (${spList.length}处)`
+    : '0% (无突发污染)';
   document.getElementById('mEdges').textContent = (s.switching_events || 0).toLocaleString();
+  curInpaintIdx = 0;
 
   totalDur = s.duration_s || 10.0;
   viewT0 = Math.max(0, totalDur * 0.25);
@@ -793,6 +812,26 @@ function drawScope() {
   document.getElementById('scopeInfo').textContent =
     `窗口: ${viewT0.toFixed(4)} s ~ ${viewT1.toFixed(4)} s (跨度 ${spanMs >= 1000 ? (spanMs/1000).toFixed(2)+' s' : spanMs.toFixed(2)+' ms'})`;
 
+  // Highlight AI Slanted-Ridge Predicted / Inpainted burst zones on oscilloscope
+  if (curSession && curSession.inpainted_spans && curSession.inpainted_spans.length) {
+    curSession.inpainted_spans.forEach(([s0, s1]) => {
+      if (s1 <= tMin || s0 >= tMin + tSpan) return;
+      const x0 = Math.max(0, ((s0 - tMin) / tSpan) * W);
+      const x1 = Math.min(W, ((s1 - tMin) / tSpan) * W);
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.13)';
+      ctx.fillRect(x0, 0, Math.max(2, x1 - x0), H);
+      ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x0, H); ctx.moveTo(x1, 0); ctx.lineTo(x1, H); ctx.stroke();
+      ctx.setLineDash([]);
+      if (x1 - x0 > 46) {
+        ctx.fillStyle = '#fbbf24';
+        ctx.font = 'bold 11px sans-serif';
+        ctx.fillText('AI 斜线预测修补区', x0 + 6, 16);
+      }
+    });
+  }
+
   function plotTrace(arr, color, lw, isStep = false) {
     if (!arr) return;
     ctx.strokeStyle = color;
@@ -897,12 +936,13 @@ function renderTrainHistory(hist) {
   const tbody = document.getElementById('trainLogBody');
   tbody.innerHTML = '';
   hist.slice().reverse().forEach(h => {
-    const v = h.val || { mild: {}, extreme: {} };
+    const v = h.val || { mild: {}, extreme: {}, burst: {} };
+    const bGap = (v.burst && v.burst.gap_f1 != null) ? `${v.burst.gap_f1}%` : '--';
     const tr = document.createElement('tr');
     tr.innerHTML = `<td>${h.step}/${h.total_steps}</td><td>${h.elapsed_s}</td><td>${h.device}</td>
       <td>${(h.tot||0).toFixed(4)}</td><td>${v.mild.pulse_f1||0}%</td>
       <td style="color:#2ee89e;font-weight:700">${v.extreme.pulse_f1||0}%</td>
-      <td>${v.extreme.pol_lock||0}%</td><td>${v.extreme.rmse||0}</td>`;
+      <td style="color:#38bdf8;font-weight:700">${bGap}</td><td>${v.extreme.rmse||0}</td>`;
     tbody.appendChild(tr);
   });
 
@@ -930,6 +970,16 @@ function renderTrainHistory(hist) {
     const f1 = (h.val && h.val.extreme ? h.val.extreme.pulse_f1 : 0) / 100.0;
     const x = 40 + ((c.width - 70) * h.step) / maxStep;
     const y = c.height - 25 - (c.height - 45) * f1;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+
+  // Burst-Gap Inpaint F1 curve (cyan, 0..100%)
+  ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2; ctx.beginPath();
+  hist.forEach((h, i) => {
+    const gf1 = (h.val && h.val.burst && h.val.burst.gap_f1 != null ? h.val.burst.gap_f1 : 0) / 100.0;
+    const x = 40 + ((c.width - 70) * h.step) / maxStep;
+    const y = c.height - 25 - (c.height - 45) * gf1;
     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
   });
   ctx.stroke();

@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""EMRestoreNet V3: CUDA/AMP & CPU Compatible 2D Slanted-Ridge + ResTCN + BiGRU-Attention."""
+"""EMRestoreNet V4: Slanted-Ridge Waveform Predictor & Masked Burst-Noise Inpainting Network.
+
+Key V4 Capabilities (backward-compatible with V3 checkpoints via warm-start):
+  1. 2D Slanted-Ridge Extractor + Dilated Temporal Ridge Completer (`ridge_inpaint`) that bridges
+     broken harmonic & carrier-sideband trajectories across episodic burst noise or dropouts.
+  2. Frame-level Corruption / Anomaly Detector (`corrupt_detector`) at 1.5 kHz resolution (0.67 ms),
+     combining internal time-frequency ridge discrepancy with optional Stage-1 pre-inpaint hints.
+  3. Corruption-Gated U-Net Skip Suppression + Analytic Chebyshev Quadrature Phase Oscillator
+     (`head_f1_cos` + `phase_synth0` / `phase_synth1`): when local input frames are polluted by
+     burst noise, corrupted high-res skip connections (s0..s3) are suppressed and replaced by
+     clean bidirectional BiGRU + Multi-Head Attention modulation embeddings locked to the
+     continuous before/after fundamental phase trajectory (sin/cos odd harmonics 1, 3, 5, 7).
+"""
 
 from __future__ import annotations
 
@@ -46,7 +58,7 @@ class UpsampleSkipBlock(nn.Module):
 
 
 class SlantedRidgeExtractor2D(nn.Module):
-    """2D Time-Frequency module that isolates continuous slanted lines & ignores orthogonal noise."""
+    """2D Time-Frequency module that isolates continuous slanted lines & completes broken trajectories."""
 
     def __init__(self, n_freq_bins: int = 192, out_ch: int = 48) -> None:
         super().__init__()
@@ -70,6 +82,11 @@ class SlantedRidgeExtractor2D(nn.Module):
             nn.BatchNorm1d(out_ch),
             nn.SiLU(inplace=True),
         )
+        # V4 temporal ridge trajectory completer across +-120ms STFT context
+        self.ridge_inpaint_tcn = FastResTCN(out_ch, (1, 3, 9))
+        self.ridge_inpaint_out = nn.Conv1d(out_ch, out_ch, kernel_size=1, bias=True)
+        nn.init.zeros_(self.ridge_inpaint_out.weight)
+        nn.init.zeros_(self.ridge_inpaint_out.bias)
 
     def forward(self, mag_nb: torch.Tensor) -> torch.Tensor:
         m = mag_nb[:, :self.n_freq, :].unsqueeze(1)
@@ -82,11 +99,12 @@ class SlantedRidgeExtractor2D(nn.Module):
         gated = feat2d * (0.15 + 0.85 * self.ridge_gate(feat2d))
         pooled = self.freq_pool(gated)
         B, C, Fp, T = pooled.shape
-        return self.proj(pooled.reshape(B, C * Fp, T))
+        r = self.proj(pooled.reshape(B, C * Fp, T))
+        return r + self.ridge_inpaint_out(self.ridge_inpaint_tcn(r))
 
 
 class EMRestoreNet(nn.Module):
-    """V3 Slanted-Ridge-Aware Dual-Domain + Multi-Cycle Attention + Polarity-Locked Restorer."""
+    """V4 Slanted-Ridge Dual-Domain + Burst-Masked Skip-Gated Waveform Predictor."""
 
     def __init__(self, base_ch: int = 28) -> None:
         super().__init__()
@@ -133,6 +151,17 @@ class EMRestoreNet(nn.Module):
             nn.SiLU(inplace=True),
         )
 
+        # V4 Episodic Corruption / Dropout Mask Detector (1.5 kHz frame rate)
+        self.corrupt_detector = nn.Sequential(
+            nn.Conv1d(c3 + 24 + 48 + 1, 32, kernel_size=5, padding=2, bias=False),
+            nn.BatchNorm1d(32),
+            nn.SiLU(inplace=True),
+            FastResTCN(32, (1, 3, 9)),
+            nn.Conv1d(32, 1, kernel_size=3, padding=1),
+        )
+        nn.init.normal_(self.corrupt_detector[-1].weight, mean=0.0, std=1e-3)
+        nn.init.constant_(self.corrupt_detector[-1].bias, -3.2)
+
         self.down4 = nn.Sequential(
             nn.Conv1d(c3, c4, kernel_size=6, stride=4, padding=1, bias=False),
             nn.BatchNorm1d(c4),
@@ -157,11 +186,33 @@ class EMRestoreNet(nn.Module):
             nn.Linear(c4 * 2, c4),
         )
 
+        # Bottleneck-to-skip context hallucination projections when local skips are masked
+        self.ctx_fill3 = nn.Conv1d(c4, c3, kernel_size=1, bias=True)
+        self.ctx_fill2 = nn.Conv1d(c3, c2, kernel_size=1, bias=True)
+        nn.init.zeros_(self.ctx_fill3.weight)
+        nn.init.zeros_(self.ctx_fill3.bias)
+        nn.init.zeros_(self.ctx_fill2.weight)
+        nn.init.zeros_(self.ctx_fill2.bias)
+
         self.up3 = UpsampleSkipBlock(c4, c3, c3, dilations=(1, 2, 4, 8))
-        self.head_f1_low = nn.Conv1d(c3, 1, kernel_size=3, padding=1)
+        self.head_f1_low = nn.Conv1d(c3, 1, kernel_size=3, padding=1)  # sin(theta_ab)
+        self.head_f1_cos = nn.Conv1d(c3, 1, kernel_size=3, padding=1)  # cos(theta_ab)
 
         self.up2 = UpsampleSkipBlock(c3, c2, c2, dilations=(1, 3, 9))
         self.up1 = UpsampleSkipBlock(c2, c1, c1, dilations=(1, 3))
+
+        # Analytic Chebyshev odd-harmonic oscillator (1, 3, 5, 7) skip synthesizer at 24kHz & 48kHz
+        self.phase_synth1 = nn.Sequential(
+            nn.Conv1d(8 + c2, c1, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm1d(c1),
+            nn.SiLU(inplace=True),
+        )
+        self.phase_synth0 = nn.Sequential(
+            nn.Conv1d(8 + c1, c0, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm1d(c0),
+            nn.SiLU(inplace=True),
+        )
+
         self.up0 = UpsampleSkipBlock(c1, c0, c0, dilations=(1, 2))
 
         self.final_refine = nn.Sequential(
@@ -174,6 +225,24 @@ class EMRestoreNet(nn.Module):
 
         self.register_buffer("win_512", torch.hann_window(512), persistent=False)
         self.register_buffer("win_2048", torch.hann_window(2048), persistent=False)
+
+    @staticmethod
+    def _build_odd_harmonic_oscillator(s1: torch.Tensor, c1: torch.Tensor) -> torch.Tensor:
+        """Compute exact odd Chebyshev harmonic basis [sin/cos(1, 3, 5, 7 * theta)] from (sin, cos)."""
+        r = torch.sqrt(s1 * s1 + c1 * c1 + 1e-4)
+        denom = torch.clamp(r, min=0.25)
+        sn = s1 / denom
+        cn = c1 / denom
+        act_env = torch.clamp(r / 0.35, 0.0, 1.0)
+
+        c2 = cn * cn - sn * sn
+        s3 = 3.0 * sn - 4.0 * (sn * sn * sn)
+        c3 = 4.0 * (cn * cn * cn) - 3.0 * cn
+        s5 = 2.0 * s3 * c2 - sn
+        c5 = 2.0 * c3 * c2 - cn
+        s7 = 2.0 * s5 * c2 - s3
+        c7 = 2.0 * c5 * c2 - c3
+        return torch.cat([sn, cn, s3, c3, s5, c5, s7, c7], dim=1) * act_env
 
     def _blind_wiener_whiten(self, x_loc: torch.Tensor, sr: float = 48000.0) -> torch.Tensor:
         """Zero-phase blind spectral tilt & resonance equalizer (FP32-guarded for cuFFT AMP safety)."""
@@ -239,11 +308,16 @@ class EMRestoreNet(nn.Module):
         self,
         x: torch.Tensor,
         ref_scale: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        corrupt_hint: torch.Tensor | None = None,
+        return_aux: bool = False,
+        enable_inpaint: bool = True,
+    ):
         B, L_orig = x.shape
         rem = L_orig % 128
         if rem != 0:
             x = F.pad(x, (0, 128 - rem), mode="reflect")
+            if corrupt_hint is not None:
+                corrupt_hint = F.pad(corrupt_hint, (0, 128 - rem), mode="constant", value=0.0)
         L = x.shape[-1]
 
         feats, x_spec_src = self._extract_input_features(x, ref_scale)
@@ -275,9 +349,30 @@ class EMRestoreNet(nn.Module):
         f_wb = self.spec_wb_proj(mag_wb_32.to(s3.dtype))
         f_ridge = F.interpolate(self.ridge_2d(mag_nb_32.to(s3.dtype)), size=T3, mode="linear", align_corners=False)
 
-        s3_f = self.fuse_1k5(torch.cat([s3, f_wb, f_ridge], dim=1))
+        raw_cat3 = torch.cat([s3, f_wb, f_ridge], dim=1)
+        s3_f = self.fuse_1k5(raw_cat3)
 
-        s4 = self.down4(s3_f)
+        # V4 Corruption / Dropout Detection & Context Skip Gating
+        if corrupt_hint is not None:
+            hint_t3 = F.adaptive_max_pool1d(corrupt_hint.unsqueeze(1).to(s3.dtype), T3)
+        else:
+            hint_t3 = torch.zeros((B, 1, T3), dtype=s3.dtype, device=s3.device)
+
+        corr_logits_t3 = self.corrupt_detector(torch.cat([raw_cat3, hint_t3], dim=1))
+        m_prob_t3 = torch.sigmoid(corr_logits_t3.float()).to(s3.dtype)
+        if corrupt_hint is not None:
+            m_eff_t3 = torch.maximum(m_prob_t3, 0.78 * hint_t3)
+        else:
+            m_eff_t3 = m_prob_t3
+
+        # Dead-zone < 0.12 ensures clean frames suffer ZERO skip attenuation (100% microsecond edge sharpness)
+        if enable_inpaint:
+            g_t3 = torch.clamp((m_eff_t3 - 0.12) / 0.88, 0.0, 1.0)
+        else:
+            g_t3 = torch.zeros_like(m_eff_t3)
+
+        # Attenuate corrupted frames entering down4 so BiGRU + Multi-Head Attention interpolate from clean anchors
+        s4 = self.down4(s3_f * (1.0 - 0.82 * g_t3))
         seq = s4.transpose(1, 2)
         g_out, _ = self.bigru(seq)
         seq = seq + self.gru_proj(g_out)
@@ -287,13 +382,37 @@ class EMRestoreNet(nn.Module):
         seq = seq + self.ffn(seq)
         b4 = seq.transpose(1, 2)
 
-        d3 = self.up3(b4, s3_f)
-        f1_low = torch.tanh(self.head_f1_low(d3))
-        v_f1_hat = F.interpolate(f1_low, size=L, mode="linear", align_corners=False)[:, 0, :]
+        b4_up3 = F.interpolate(self.ctx_fill3(b4), size=T3, mode="linear", align_corners=False)
+        s3_skip = s3_f * (1.0 - 0.86 * g_t3) + b4_up3 * g_t3
+        d3 = self.up3(b4, s3_skip)
 
-        d2 = self.up2(d3, s2)
-        d1 = self.up1(d2, s1)
-        d0 = self.up0(d1, s0)
+        f1_sin_low = torch.tanh(self.head_f1_low(d3))
+        f1_cos_low = torch.tanh(self.head_f1_cos(d3))
+        v_f1_hat = F.interpolate(f1_sin_low, size=L, mode="linear", align_corners=False)[:, 0, :]
+        v_f1_cos = F.interpolate(f1_cos_low, size=L, mode="linear", align_corners=False)[:, 0, :]
+
+        g_t2 = F.interpolate(g_t3, size=s2.shape[-1], mode="linear", align_corners=False)
+        d3_up2 = F.interpolate(self.ctx_fill2(d3), size=s2.shape[-1], mode="linear", align_corners=False)
+        s2_skip = s2 * (1.0 - 0.88 * g_t2) + d3_up2 * g_t2
+        d2 = self.up2(d3, s2_skip)
+
+        # High-resolution phase-locked odd harmonic replacement where local s1 / s0 skips are burst-corrupted
+        g_t1 = F.interpolate(g_t3, size=s1.shape[-1], mode="linear", align_corners=False)
+        s_t1 = F.interpolate(f1_sin_low, size=s1.shape[-1], mode="linear", align_corners=False)
+        c_t1 = F.interpolate(f1_cos_low, size=s1.shape[-1], mode="linear", align_corners=False)
+        osc1 = self._build_odd_harmonic_oscillator(s_t1, c_t1)
+        d2_up1 = F.interpolate(d2, size=s1.shape[-1], mode="linear", align_corners=False)
+        fill1 = self.phase_synth1(torch.cat([osc1, d2_up1], dim=1))
+        s1_skip = s1 * (1.0 - 0.90 * g_t1) + fill1 * g_t1
+        d1 = self.up1(d2, s1_skip)
+
+        g_t0 = F.interpolate(g_t3, size=L, mode="linear", align_corners=False)
+        osc0 = self._build_odd_harmonic_oscillator(v_f1_hat.unsqueeze(1), v_f1_cos.unsqueeze(1))
+        d1_up0 = F.interpolate(d1, size=L, mode="linear", align_corners=False)
+        fill0 = self.phase_synth0(torch.cat([osc0, d1_up0], dim=1))
+        s0_skip = s0 * (1.0 - 0.92 * g_t0) + fill0 * g_t0
+        d0 = self.up0(d1, s0_skip)
+
         d0 = self.final_refine(torch.cat([d0, v_f1_hat.unsqueeze(1)], dim=1))
 
         logits_3 = self.head_logits(d0)
@@ -301,8 +420,15 @@ class EMRestoreNet(nn.Module):
         q_exp = probs[:, 2, :] - probs[:, 0, :]
         v_analog = q_exp + 0.36 * torch.tanh(self.head_res(d0)[:, 0, :])
 
+        corr_logits_full = F.interpolate(corr_logits_t3, size=L, mode="linear", align_corners=False)[:, 0, :]
+
         if rem != 0:
             logits_3 = logits_3[..., :L_orig]
             v_analog = v_analog[..., :L_orig]
             v_f1_hat = v_f1_hat[..., :L_orig]
+            v_f1_cos = v_f1_cos[..., :L_orig]
+            corr_logits_full = corr_logits_full[..., :L_orig]
+
+        if return_aux:
+            return logits_3, v_analog, v_f1_hat, v_f1_cos, corr_logits_full
         return logits_3, v_analog, v_f1_hat

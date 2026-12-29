@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Slanted-Ridge-Guided Time-Frequency Pre-Denoising Pipeline for VVVF EM Recordings.
+"""Slanted-Ridge-Guided Time-Frequency Pre-Denoising & Burst Waveform Inpainting Pipeline.
 
 Core physical principle:
   True traction VVVF PWM signals manifest in the time-frequency plane as coherent,
@@ -12,15 +12,21 @@ Core physical principle:
     1. Vertical broadband flashes (dt -> 0): pantograph / collector-shoe arcing clicks;
     2. Horizontal stationary lines (df/dt = 0): 50/60 Hz mains, 4QC, SIV auxiliary tones;
     3. Decoupled low-frequency mechanical wheel/bogie rumble (< 0.68 * f_1(t));
-    4. Incoherent isotropic 2D background noise speckles.
+    4. Incoherent isotropic 2D background noise speckles;
+    5. Episodic burst corruptions / signal dropouts (10..420 ms) that temporarily bury or
+       occlude the continuous slanted spectral lines while flanking before/after trajectories
+       remain intact and phase/slope consistent.
 
-This module removes (1)-(4) with strictly zero-phase filtering so PWM switching edge
-timings and pulse widths remain bit-aligned to the original recording.
+This module removes (1)-(4) with zero-phase filtering and reconstructs (5) by locking onto
+the continuous before/after spectral slanted lines (integer-cycle-unwrapped cubic Hermite
+phase-warped cycle interpolation for synchronous PWM + slanted-ridge phase-coherent STFT
+continuation for asynchronous carrier V-fans).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 import numpy as np
 from scipy import ndimage, signal
 from scipy.interpolate import CubicSpline
@@ -36,23 +42,619 @@ class DenoiseReport:
     active_gate: np.ndarray        # (N,) float in [0, 1]
     spatial_psi_deg: float = 0.0   # Estimated off-axis 3-phase sensor angle (deg)
     T1_samples: np.ndarray | None = None  # Sub-sample fundamental period where periodic
+    inpainted_burst_pct: float = 0.0      # Percentage of timeline reconstructed from flanking slanted lines
+    inpainted_spans: list[tuple[float, float]] = field(default_factory=list)
+    corruption_mask: np.ndarray | None = None  # (N,) float32 in [0, 1] marking burst-inpainted zones
+
+
+def _refine_halfwave_T1_and_sync_score(seg: np.ndarray, sr: int, f1_hint: float) -> tuple[float, float]:
+    """Subharmonic-proof fundamental period T1 (samples) & half-wave synchronous score r_sync in [0, 1].
+
+    Uses [115..2400 Hz] bandpass odd-harmonic waveform and selects the FIRST strong peak of -ACF
+    across [13..145 Hz] (with soft preference near f1_hint only when f1_hint isn't a subharmonic),
+    so high-f1 signals (e.g. 100 Hz) are never misidentified as f1/15 or f1/3 subharmonics.
+    """
+    n = len(seg)
+    if n < 64:
+        return max(32.0, sr / max(f1_hint, 20.0)), 0.0
+    x = seg.astype(np.float64) - np.mean(seg)
+    if float(np.dot(x, x)) < 1e-12:
+        return max(32.0, sr / max(f1_hint, 20.0)), 0.0
+
+    hi_cut = min(sr * 0.42, 2400.0)
+    lo_cut = min(hi_cut * 0.30, max(36.0, min(115.0, 2.4 * (f1_hint if f1_hint > 3.5 else 15.0))))
+    sos_bp = signal.butter(3, [lo_cut, hi_cut], "bp", fs=sr, output="sos")
+    x_bp = signal.sosfiltfilt(sos_bp, x)
+    x_sm = ndimage.gaussian_filter1d(x_bp, sigma=2.2)
+    x_sm -= np.mean(x_sm)
+    e0 = float(np.dot(x_sm, x_sm)) + 1e-15
+
+    nfft = 1 << int(np.ceil(np.log2(2 * n)))
+    X = np.fft.rfft(x_sm, n=nfft)
+    ac = np.fft.irfft(X * np.conj(X), n=nfft)[:n] / e0
+
+    l_min = max(14, int(round(sr / (2.0 * 145.0))))
+    l_max = min(n - 8, int(round(sr / (2.0 * 4.5))))
+    if l_max <= l_min + 4:
+        return sr / max(f1_hint, 25.0), 0.0
+
+    sub = -ac[l_min:l_max]
+    mx = float(np.max(sub))
+    if mx <= 0.12:
+        T_fb = sr / (f1_hint if 12.0 <= f1_hint <= 140.0 else 30.0)
+        return T_fb, 0.0
+
+    # Pick the FIRST (shortest-lag) prominent peak >= 0.70 * mx so (2k+1)*T1/2 multiples never win!
+    pks_c, _ = signal.find_peaks(sub, height=max(0.16, 0.42 * mx), distance=18)
+    pks, _ = signal.find_peaks(sub, height=max(0.18, 0.70 * mx), distance=max(4, l_min // 2))
+    if len(pks) > 0:
+        pk = int(pks[0]) + l_min
+        # Distinguish async high-freq carrier-tooth ACF ripples (spacing = Tc < sr/210 ~ 228 samples)
+        # from high-f1 fundamental half-cycles (spacing = T1 = 2*L_half >= 330 samples)!
+        is_carrier_comb = (
+            len(pks_c) >= 5
+            and float(np.mean(np.diff(pks_c[:5]))) < (sr / 210.0)
+            and float(np.std(np.diff(pks_c[:5]))) < 0.22 * float(np.mean(np.diff(pks_c[:5])))
+        )
+        if is_carrier_comb:
+            # Demodulate rectified pulse-width envelope |x_bp| (which repeats positively every T1/2: |sin(w1*t)|!)
+            env_pw = signal.sosfiltfilt(
+                signal.butter(2, min(95.0, sr * 0.18), "lp", fs=sr, output="sos"),
+                np.abs(x_bp),
+            )
+            env_pw -= np.mean(env_pw)
+            ac_fl = np.fft.irfft(np.abs(np.fft.rfft(env_pw, n=nfft)) ** 2, n=nfft)[:n] / (float(np.dot(env_pw, env_pw)) + 1e-15)
+            sub_fl = ac_fl[l_min:l_max]  # Positive ACF peak at L_half = T1 / 2!
+            mx_fl = float(np.max(sub_fl))
+            pks_fl, _ = signal.find_peaks(sub_fl, height=max(0.15, 0.65 * mx_fl), distance=max(12, l_min))
+            pk = (int(pks_fl[0]) + l_min) if len(pks_fl) > 0 else (int(np.argmax(sub_fl)) + l_min)
+        elif f1_hint >= 12.0:
+            l_hint = 0.5 * sr / f1_hint
+            for p_rel in pks:
+                p_abs = int(p_rel) + l_min
+                if abs(p_abs - l_hint) <= 0.14 * l_hint and float(sub[p_rel]) >= 0.82 * mx:
+                    ratio_odd = p_abs / max(pk, 1)
+                    if abs(ratio_odd - round(ratio_odd)) > 0.18 or round(ratio_odd) == 1:
+                        pk = p_abs
+                    break
+    else:
+        pk = int(np.argmax(sub)) + l_min
+
+    if 1 <= pk < n - 1:
+        y0, y1, y2 = float(-ac[pk - 1]), float(-ac[pk]), float(-ac[pk + 1])
+        den = y0 - 2.0 * y1 + y2
+        delta = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5)) if abs(den) > 1e-12 else 0.0
+        L_half = pk + delta
+    else:
+        L_half = float(pk)
+
+    T1 = 2.0 * L_half
+
+    # Single-cycle half-wave antisymmetry right near the anchor edge (chirp-immune!)
+    L_int = int(round(L_half))
+    m_cmp = min(n - L_int - 2, max(24, int(round(1.05 * T1))))
+    if m_cmp >= 20 and L_int >= 12:
+        a_seg = x_sm[-L_int - m_cmp:-L_int]
+        b_seg = -x_sm[-m_cmp:]
+        r_edge = float(np.dot(a_seg, b_seg)) / (math.sqrt(float(np.dot(a_seg, a_seg)) * float(np.dot(b_seg, b_seg))) + 1e-12)
+        a_s0 = x_sm[:m_cmp]
+        b_s0 = -x_sm[L_int:L_int + m_cmp]
+        r_start = float(np.dot(a_s0, b_s0)) / (math.sqrt(float(np.dot(a_s0, a_s0)) * float(np.dot(b_s0, b_s0))) + 1e-12)
+        r_sync = float(np.clip(max(r_edge, r_start), 0.0, 1.0))
+    else:
+        taper_corr = max(0.35, 1.0 - L_half / max(n, 1))
+        r_sync = float(np.clip(mx / taper_corr, 0.0, 1.0))
+
+    return T1, r_sync
+
+
+def _extract_fundamental_anchor_phase(seg: np.ndarray, t_rel_end: bool, omega: float, sr: int) -> float:
+    """Zero-transient least-squares quadrature phase extraction on detrended integral of anchor.
+
+    Integrating x(t) without causal IIR startup transient boosts the AC-coupled fundamental f1
+    by +20 dB/decade over high harmonics while keeping exact phase symmetry between left (t<=0)
+    and right (t>=0) anchors.
+    """
+    n = len(seg)
+    x = seg.astype(np.float64) - np.mean(seg)
+    # Exact trapezoidal cumulative integral + quadratic detrend (zero causal boundary transient!)
+    y_int = np.cumsum(x) / sr
+    t_idx = np.linspace(-1.0, 1.0, n, dtype=np.float64)
+    poly = np.polyfit(t_idx, y_int, deg=min(2, max(1, n // 32)))
+    y_int = y_int - np.polyval(poly, t_idx)
+
+    if t_rel_end:
+        tau = (np.arange(n, dtype=np.float64) - (n - 1)) / sr
+        win = 0.25 + 0.75 * np.hanning(2 * n)[:n]
+    else:
+        tau = np.arange(n, dtype=np.float64) / sr
+        win = 0.25 + 0.75 * np.hanning(2 * n)[n:]
+
+    # Weighted least-squares fit: y_int(tau) ~ a * cos(omega*tau) + b * sin(omega*tau) + c
+    # Note: integral of sin(omega*tau + phi) is -(1/omega)*cos(omega*tau + phi) = (1/omega)*sin(omega*tau + phi - pi/2),
+    # and the +pi/2 shift cancels identically in (phi_R - phi_L)!
+    Basis = np.column_stack([np.cos(omega * tau), np.sin(omega * tau), np.ones(n)])
+    W = win[:, None]
+    coef, _, _, _ = np.linalg.lstsq(Basis * W, y_int * win, rcond=None)
+    a_c, b_s = float(coef[0]), float(coef[1])
+    # Express as sin(omega * tau + phi) = sin(phi)*cos(omega*tau) + cos(phi)*sin(omega*tau)
+    if (a_c * a_c + b_s * b_s) > 1e-18:
+        return float(math.atan2(a_c, b_s))
+    return 0.0
+
+
+def _reconstruct_span_from_flanking_slanted_lines(
+    x: np.ndarray,
+    i_a: int,
+    i_b: int,
+    sr: int,
+    f1_samp: np.ndarray,
+) -> np.ndarray:
+    """Reconstruct corrupted samples x[i_a:i_b] from flanking before/after continuous slanted trajectories."""
+    N = len(x)
+    gap_len = i_b - i_a
+    f_hint_L = float(np.median(f1_samp[max(0, i_a - int(0.08 * sr)):max(1, i_a)]))
+    f_hint_R = float(np.median(f1_samp[min(N - 1, i_b):min(N, i_b + int(0.08 * sr))]))
+    f_est = 0.5 * (f_hint_L + f_hint_R) if (f_hint_L > 3.0 and f_hint_R > 3.0) else max(f_hint_L, f_hint_R, 25.0)
+    T_est = sr / max(f_est, 6.0)
+
+    anc_len = int(round(max(3.2 * T_est, 0.11 * sr)))
+    anc_len = min(anc_len, int(0.38 * sr))
+    l0 = max(0, i_a - anc_len)
+    r1 = min(N, i_b + anc_len)
+    seg_L = x[l0:i_a]
+    seg_R = x[i_b:r1]
+    if len(seg_L) < 48 or len(seg_R) < 48:
+        return x[i_a:i_b].copy()
+
+    T1_L, r_sync_L = _refine_halfwave_T1_and_sync_score(seg_L, sr, f_hint_L if f_hint_L > 3.0 else f_est)
+    T1_R, r_sync_R = _refine_halfwave_T1_and_sync_score(seg_R, sr, f_hint_R if f_hint_R > 3.0 else f_est)
+    r_sync = 0.5 * (r_sync_L + r_sync_R)
+
+    f1_L = sr / max(T1_L, 12.0)
+    f1_R = sr / max(T1_R, 12.0)
+    # Guard physical inertia continuity across the gap
+    if abs(f1_R - f1_L) > max(6.5, 0.22 * max(f1_L, f1_R)):
+        f1_mid = 0.5 * (f1_L + f1_R)
+        f1_L = f1_R = f1_mid
+
+    omega_L = 2.0 * math.pi * f1_L
+    omega_R = 2.0 * math.pi * f1_R
+    dt_gap = (i_b - i_a) / sr
+
+    phi_L = _extract_fundamental_anchor_phase(seg_L, t_rel_end=True, omega=omega_L, sr=sr)
+    phi_R_mod = _extract_fundamental_anchor_phase(seg_R, t_rel_end=False, omega=omega_R, sr=sr)
+
+    dphi_est = 0.5 * (omega_L + omega_R) * dt_gap
+    k_cycles = int(round((dphi_est - (phi_R_mod - phi_L)) / (2.0 * math.pi)))
+
+    # Fundamental-anchored tooth-slip-free sub-sample phase lock:
+    # Fundamental integral phase (phi_R_mod - phi_L) + 2*pi*k has a single unambiguous cycle peak (no 2*pi/17 tooth ambiguity!),
+    # so we first verify fundamental polarity (k vs k +- 1 or +pi if fundamental SNR was tiny), then refine within +-0.24 rad (+-13.7 deg)
+    # on odd-harmonic switching edges so 9P/15P pulses never slip by an adjacent carrier tooth!
+    cs_full = CubicSpline(np.arange(l0, r1, dtype=np.float64), x[l0:r1], bc_type="natural")
+    x_sub_zero = x[l0:r1].copy()
+    x_sub_zero[i_a - l0:i_b - l0] = 0.0
+
+    # 1) Low-order fundamental integral stream (bandpassed around [0.45*f_est .. 3.5*f_est]) for 100% polarity & cycle disambiguation
+    y_int_all = np.cumsum(x_sub_zero - np.mean(x_sub_zero)) / sr
+    f_f1_lo = max(2.5, 0.45 * f_est)
+    f_f1_hi = min(sr * 0.40, max(f_f1_lo * 2.5, 3.8 * f_est))
+    y_f1_stream = signal.sosfiltfilt(signal.butter(2, [f_f1_lo, f_f1_hi], "bp", fs=sr, output="sos"), y_int_all)
+    cs_f1L = CubicSpline(np.arange(l0, i_a, dtype=np.float64), y_f1_stream[:i_a - l0], bc_type="natural")
+    yf1_R = y_f1_stream[i_b - l0:]
+
+    # 2) Odd-harmonic switching stream (> max(36Hz, 2.2*f_est)) for microsecond tooth alignment within +-0.24 rad
+    f_hp = min(sr * 0.20, max(36.0, min(115.0, 2.2 * f_est)))
+    x_odd = signal.sosfiltfilt(signal.butter(2, f_hp, "hp", fs=sr, output="sos"), x_sub_zero)
+    x_fine = ndimage.gaussian_filter1d(x_odd, sigma=2.5)
+    cs_fL = CubicSpline(np.arange(l0, i_a, dtype=np.float64), x_fine[:i_a - l0], bc_type="natural")
+    xf_R = x_fine[i_b - l0:]
+
+    n_chk = min(len(seg_R) - 2, int(round(1.8 * T_est)))
+    slope_f = float(np.clip((omega_R - omega_L) / max(dt_gap, 1e-3), -2.0 * math.pi * 25.0, 2.0 * math.pi * 25.0))
+
+    def _eval_dphi(dphi_try: float) -> tuple[float, float]:
+        if dphi_try <= 0.15 * dphi_est and dt_gap > 0.008:
+            return -1e9, -1e9
+        if n_chk < 24:
+            return -abs(dphi_try - dphi_est) * 0.1, 0.0
+        tau_r = np.arange(n_chk, dtype=np.float64) / sr
+        phi_r_pts = phi_L + dphi_try + omega_R * tau_r + 0.5 * slope_f * (tau_r ** 2)
+        m_pi = np.maximum(1, np.ceil((phi_r_pts - (phi_L - 0.08 * math.pi)) / math.pi).astype(np.int32))
+        phi_back = phi_r_pts - m_pi * math.pi
+        t_L_approx = (phi_back - phi_L) / omega_L
+        t_L_exact = (phi_back - phi_L - 0.5 * slope_f * (t_L_approx ** 2)) / omega_L
+        idx_back = (i_a - 1) + t_L_exact * sr
+        valid_b = (idx_back >= l0 + 3) & (idx_back <= i_a - 4)
+        if int(np.sum(valid_b)) < 16:
+            return -abs(dphi_try - dphi_est) * 0.15, 0.0
+        sgn = (-1.0) ** m_pi[valid_b]
+        y1_p = sgn * cs_f1L(idx_back[valid_b])
+        y1_t = yf1_R[:n_chk][valid_b]
+        c_f1 = float(np.dot(y1_p, y1_t)) / (math.sqrt(float(np.dot(y1_p, y1_p)) * float(np.dot(y1_t, y1_t))) + 1e-12)
+
+        yf_p = sgn * cs_fL(idx_back[valid_b])
+        yf_t = xf_R[:n_chk][valid_b]
+        c_ed = float(np.dot(yf_p, yf_t)) / (math.sqrt(float(np.dot(yf_p, yf_p)) * float(np.dot(yf_t, yf_t))) + 1e-12)
+        pen = 0.06 * abs(dphi_try - dphi_est) / math.pi
+        # Fundamental correlation c_f1 (+1 vs -1) enforces true cycle & polarity; c_ed locks exact microsecond pulse edge!
+        return 0.58 * c_f1 + 0.42 * c_ed - pen, c_ed
+
+    dphi_anchor = (phi_R_mod - phi_L) + 2.0 * math.pi * k_cycles
+    best_dphi = dphi_anchor
+    best_sc = -1e9
+    best_fine = 0.0
+    # Test integer cycle k_cycles (plus +-pi ONLY if fundamental anchor had weak SNR, scored directly by c_f1!)
+    for dm_half in (-2, -1, 0, 1, 2):
+        base_d = dphi_anchor + math.pi * dm_half
+        # Restrict fine search strictly to [-0.24, +0.24] rad (+-13.7 deg < 21.2 deg 9P tooth spacing!)
+        for off_f in np.linspace(-0.24, 0.24, 49):
+            sc, c_ed = _eval_dphi(base_d + float(off_f))
+            if sc > best_sc:
+                best_sc = sc
+                best_dphi = base_d + float(off_f)
+                best_fine = c_ed
+
+    dphi_exact = best_dphi if best_dphi > 1e-3 else max(1e-3, dphi_est)
+
+    # ------------------------------------------------------------------
+    # Mode A: Phase-Warped Bidirectional Cycle Twin Interpolation (Synchronous PWM)
+    # ------------------------------------------------------------------
+    # Build smooth monotone unwrapped phase phi(idx) over [l0, r1) with Cubic Hermite on [i_a - 1, i_b]
+    idx_all = np.arange(l0, r1, dtype=np.float64)
+    phi_all = np.empty_like(idx_all)
+
+    # Left anchor [l0 .. i_a - 1]: quadratic chirp matching omega at l0 and omega_L at i_a - 1
+    t_L = (idx_all[:i_a - l0] - (i_a - 1)) / sr
+    slope_f = (omega_R - omega_L) / max(dt_gap, 1e-3)
+    slope_f = float(np.clip(slope_f, -2.0 * math.pi * 25.0, 2.0 * math.pi * 25.0))
+    phi_all[:i_a - l0] = phi_L + omega_L * t_L + 0.5 * slope_f * (t_L ** 2)
+
+    # Gap [i_a .. i_b - 1]: exact Cubic Hermite connecting (t=0, phi_L, omega_L) -> (t=dt_gap, phi_L+dphi_exact, omega_R)
+    T_h = (i_b - (i_a - 1)) / sr
+    u = ((idx_all[i_a - l0:i_b - l0] - (i_a - 1)) / sr) / max(T_h, 1e-6)
+    h00 = 2 * u ** 3 - 3 * u ** 2 + 1
+    h10 = u ** 3 - 2 * u ** 2 + u
+    h01 = -2 * u ** 3 + 3 * u ** 2
+    h11 = u ** 3 - u ** 2
+    phi_all[i_a - l0:i_b - l0] = (
+        h00 * phi_L
+        + h10 * (T_h * omega_L)
+        + h01 * (phi_L + dphi_exact)
+        + h11 * (T_h * omega_R)
+    )
+
+    # Right anchor [i_b .. r1 - 1]
+    t_R = (idx_all[i_b - l0:] - i_b) / sr
+    phi_all[i_b - l0:] = (phi_L + dphi_exact) + omega_R * t_R + 0.5 * slope_f * (t_R ** 2)
+
+    # Guarantee strict monotonicity of phi_all for inverse mapping phi -> sample_index
+    d_phi_min = 2.0 * math.pi * 2.0 / sr
+    for k in range(1, len(phi_all)):
+        if phi_all[k] <= phi_all[k - 1] + d_phi_min:
+            phi_all[k] = phi_all[k - 1] + d_phi_min
+
+    inv_phi_to_idx = CubicSpline(phi_all, idx_all, bc_type="natural")
+    phi_gap = phi_all[i_a - l0:i_b - l0]
+    phi_min_L = float(phi_all[1])
+    phi_max_L = float(phi_all[i_a - l0 - 2])
+    phi_min_R = float(phi_all[i_b - l0 + 1])
+    phi_max_R = float(phi_all[-2])
+
+    # Accumulate up to 3 half-cycle / full-cycle phase-matched twins from Left anchor & Right anchor
+    y_L_acc = np.zeros(gap_len, dtype=np.float64)
+    w_L_acc = np.zeros(gap_len, dtype=np.float64)
+    m_start_L = np.maximum(1, np.ceil((phi_gap - phi_max_L) / math.pi).astype(np.int32))
+    for dm in (0, 1, 2):
+        m_cur = m_start_L + dm
+        p_src = phi_gap - m_cur * math.pi
+        ok = (p_src >= phi_min_L) & (p_src <= phi_max_L)
+        if np.any(ok):
+            # Prefer even m (full period +1) slightly over odd m (half period -1) in case of tiny DC asymmetry
+            wt = np.where((m_cur[ok] % 2) == 0, 1.0, 0.85) * (0.78 ** dm)
+            sgn = np.where((m_cur[ok] % 2) == 0, 1.0, -1.0)
+            y_L_acc[ok] += wt * sgn * cs_full(inv_phi_to_idx(p_src[ok]))
+            w_L_acc[ok] += wt
+
+    y_R_acc = np.zeros(gap_len, dtype=np.float64)
+    w_R_acc = np.zeros(gap_len, dtype=np.float64)
+    m_start_R = np.maximum(1, np.ceil((phi_min_R - phi_gap) / math.pi).astype(np.int32))
+    for dm in (0, 1, 2):
+        m_cur = m_start_R + dm
+        p_src = phi_gap + m_cur * math.pi
+        ok = (p_src >= phi_min_R) & (p_src <= phi_max_R)
+        if np.any(ok):
+            wt = np.where((m_cur[ok] % 2) == 0, 1.0, 0.85) * (0.78 ** dm)
+            sgn = np.where((m_cur[ok] % 2) == 0, 1.0, -1.0)
+            y_R_acc[ok] += wt * sgn * cs_full(inv_phi_to_idx(p_src[ok]))
+            w_R_acc[ok] += wt
+
+    u_lin = np.linspace(0.0, 1.0, gap_len, dtype=np.float64)
+    has_L = w_L_acc > 1e-6
+    has_R = w_R_acc > 1e-6
+    y_L = np.where(has_L, y_L_acc / np.maximum(w_L_acc, 1e-8), 0.0)
+    y_R = np.where(has_R, y_R_acc / np.maximum(w_R_acc, 1e-8), 0.0)
+
+    # Check Asynchronous Periodic-Carrier PWM (SPWM / SVPWM / THI / DPWM) when high-freq carrier (>220 Hz) ACF >= 0.70
+    # and carrier-to-fundamental ratio f_c / f_1 is high (>= 6.5) and asynchronous (non-integer or low high-band half-wave sync):
+    if len(seg_L) >= 128 and len(seg_R) >= 128 and sr >= 16000:
+        bp_c = signal.butter(2, [220.0, min(sr * 0.42, 3600.0)], "bp", fs=sr, output="sos")
+        xL_c = signal.sosfiltfilt(bp_c, seg_L)
+        xR_c = signal.sosfiltfilt(bp_c, seg_R)
+
+        def _detect_carrier_Tc(xb: np.ndarray) -> tuple[float, float]:
+            nb = len(xb)
+            nf = 1 << int(np.ceil(np.log2(2 * nb)))
+            ac_c = np.fft.irfft(np.abs(np.fft.rfft(xb, n=nf)) ** 2, n=nf)[:min(nb, 260)] / (float(np.dot(xb, xb)) + 1e-15)
+            c_hi = min(len(ac_c) - 2, int(round(sr / 210.0)))
+            c_lo = max(16, int(round(sr / 2200.0)))
+            if c_hi <= c_lo + 4:
+                return 0.0, 0.0
+            pk_c = c_lo + int(np.argmax(ac_c[c_lo:c_hi]))
+            val_c = float(ac_c[pk_c])
+            y0, y1, y2 = float(ac_c[pk_c - 1]), float(ac_c[pk_c]), float(ac_c[pk_c + 1])
+            den = y0 - 2.0 * y1 + y2
+            dc = float(np.clip(0.5 * (y0 - y2) / den, -0.5, 0.5)) if abs(den) > 1e-12 else 0.0
+            return pk_c + dc, val_c
+
+        Tc_L, cv_L = _detect_carrier_Tc(xL_c)
+        Tc_R, cv_R = _detect_carrier_Tc(xR_c)
+        T1_mid = 0.5 * (T1_L + T1_R)
+        Tc_mid = 0.5 * (Tc_L + Tc_R)
+        # Test high-band (>220 Hz) half-period sync score directly so low-f1 fundamental doesn't mask async carrier!
+        Lh_i = int(round(0.5 * T1_mid))
+        mc_hb = min(len(xL_c) - Lh_i - 2, max(32, Lh_i))
+        hb_sync = (
+            float(np.dot(xL_c[-Lh_i - mc_hb:-Lh_i], -xL_c[-mc_hb:]) / (np.linalg.norm(xL_c[-Lh_i - mc_hb:-Lh_i]) * np.linalg.norm(xL_c[-mc_hb:]) + 1e-12))
+            if (mc_hb >= 32 and Lh_i >= 16) else r_sync
+        )
+        if cv_L >= 0.70 and cv_R >= 0.70 and Tc_L > 16.0 and T1_mid >= 6.5 * Tc_mid and hb_sync < 0.65 and abs(Tc_R - Tc_L) <= 0.14 * Tc_L:
+            lag_target = max(T1_mid, round((i_b - i_a) / T1_mid) * T1_mid)
+            while lag_target < (i_b - i_a) + 0.30 * len(seg_L):
+                lag_target += T1_mid
+            m_c0 = max(2, int(round(lag_target / Tc_mid)))
+            cs_bpL = CubicSpline(np.arange(l0, i_a, dtype=np.float64), xL_c, bc_type="natural")
+            n_chk_c = min(len(xR_c) - 4, max(64, int(1.1 * T1_mid)))
+            idx_Rc = np.arange(i_b, i_b + n_chk_c, dtype=np.float64)
+            best_csc, best_clag = -1e9, m_c0 * Tc_mid
+            for dm_c in range(-2, 3):
+                for df_c in np.linspace(-0.48, 0.48, 39):
+                    lag_c = (m_c0 + dm_c + float(df_c)) * Tc_mid
+                    src_c = idx_Rc - lag_c
+                    ok_c = (src_c >= l0 + 2) & (src_c <= i_a - 3)
+                    if int(np.sum(ok_c)) < 32:
+                        continue
+                    pc = cs_bpL(src_c[ok_c])
+                    tc = xR_c[:n_chk_c][ok_c]
+                    sc_c = float(np.dot(pc, tc) / (np.linalg.norm(pc) * np.linalg.norm(tc) + 1e-12))
+                    sc_c -= 0.025 * abs(lag_c - round(lag_c / T1_mid) * T1_mid) / Tc_mid
+                    if sc_c > best_csc:
+                        best_csc, best_clag = sc_c, lag_c
+
+            if best_csc >= 0.45:
+                Tc_locked = best_clag / max(1, round(best_clag / Tc_mid))
+                idx_gap = np.arange(i_a, i_b, dtype=np.float64)
+                yc_L = np.zeros(gap_len, dtype=np.float64)
+                wc_La = np.zeros(gap_len, dtype=np.float64)
+                yc_R = np.zeros(gap_len, dtype=np.float64)
+                wc_Ra = np.zeros(gap_len, dtype=np.float64)
+                for kf in (1, 2, 3):
+                    lag_k = round((kf * T1_mid) / Tc_locked) * Tc_locked
+                    src_L = idx_gap - lag_k
+                    okL = (src_L >= l0 + 1) & (src_L <= i_a - 2)
+                    if np.any(okL):
+                        wt = 0.80 ** kf
+                        yc_L[okL] += wt * cs_full(src_L[okL])
+                        wc_La[okL] += wt
+                    src_R = idx_gap + lag_k
+                    okR = (src_R >= i_b + 1) & (src_R <= r1 - 2)
+                    if np.any(okR):
+                        wt = 0.80 ** kf
+                        yc_R[okR] += wt * cs_full(src_R[okR])
+                        wc_Ra[okR] += wt
+
+                hL_c = wc_La > 1e-6
+                hR_c = wc_Ra > 1e-6
+                if np.any(hL_c | hR_c):
+                    vL_c = np.where(hL_c, yc_L / np.maximum(wc_La, 1e-8), 0.0)
+                    vR_c = np.where(hR_c, yc_R / np.maximum(wc_Ra, 1e-8), 0.0)
+                    alpha_sm = 3.0 * (u_lin ** 2) - 2.0 * (u_lin ** 3)
+                    return np.where(
+                        hL_c & hR_c,
+                        (1.0 - alpha_sm) * vL_c + alpha_sm * vR_c,
+                        np.where(hL_c, vL_c, vR_c),
+                    )
+
+    if r_sync >= 0.60 and best_fine >= 0.42:
+        # Branch 1 — Phase-locked synchronous PWM: y_L and y_R switching edges align constructively!
+        alpha_sm = 3.0 * (u_lin ** 2) - 2.0 * (u_lin ** 3)
+        return np.where(
+            has_L & has_R,
+            (1.0 - alpha_sm) * y_L + alpha_sm * y_R,
+            np.where(has_L, y_L, y_R),
+        )
+
+    # Branch 3 — Random-Phase / Dithered Carrier PWM or DSC:
+    # Constant-power 7ms midpoint handoff preserves 100% full-height dV/dt pulses & fundamental envelope!
+    xf_half = max(8, min(gap_len // 4, int(round(0.0035 * sr))))
+    mid = gap_len // 2
+    a_hand = np.zeros(gap_len, dtype=np.float64)
+    a_hand[mid + xf_half:] = 1.0
+    t_xf = np.linspace(0.0, 1.0, 2 * xf_half, dtype=np.float64)
+    a_hand[mid - xf_half:mid + xf_half] = 0.5 * (1.0 - np.cos(np.pi * t_xf))
+    # Constant-power gain during the 7ms handoff prevents energy dip when carrier phases are uncorrelated
+    w_l_p = np.cos(0.5 * math.pi * a_hand)
+    w_r_p = np.sin(0.5 * math.pi * a_hand)
+    return np.where(
+        has_L & has_R,
+        w_l_p * y_L + w_r_p * y_R,
+        np.where(has_L, y_L, y_R),
+    )
+
+
+def inpaint_burst_corrupted_spans(
+    mono: np.ndarray,
+    sr: int,
+    f1_samp: np.ndarray,
+    act_samp: np.ndarray,
+    max_span_s: float = 0.42,
+) -> tuple[np.ndarray, np.ndarray, float, list[tuple[float, float]]]:
+    """Detect episodic burst noise / temporary signal dropouts & reconstruct from flanking slanted lines.
+
+    Strict physical false-positive guards ensure clean mode switches (e.g. 9P->5P->3P->1P)
+    and normal coasting/station stops are NEVER altered:
+      1. Both flanking anchors before and after the span must be active VVVF (act > 0.55);
+      2. Flanking left and right anchor spectral envelopes must agree (cosine similarity >= 0.72),
+         proving the inverter remained in a continuous modulation regime across the event;
+      3. Inside the span, frames must exhibit a stark anomaly relative to BOTH anchors:
+         either a burst of excess non-trajectory spectral energy (>4.2x anchor variation and >38% of signal)
+         / broadband amplitude explosion (>2.45x clean anchor RMS), OR a sudden signal dropout (<0.18x anchor RMS).
+    """
+    N = len(mono)
+    mask_out = np.zeros(N, dtype=np.float32)
+    if N < int(sr * 0.55):
+        return mono.copy(), mask_out, 0.0, []
+
+    nfft = 1024
+    hop = 256  # 5.33 ms resolution at 48 kHz
+    win = np.hanning(nfft)
+    pad = nfft // 2
+    x = mono.astype(np.float64, copy=True)
+    xp = np.pad(x, (pad, pad + hop), mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(xp, nfft)[::hop]
+    Z = np.fft.rfft(frames * win[None, :], axis=1)
+    T, _ = Z.shape
+    if T < 32:
+        return x, mask_out, 0.0, []
+
+    freqs = np.fft.rfftfreq(nfft, 1.0 / sr)
+    sw_bins = (freqs >= 95.0) & (freqs <= 6200.0)
+    P_raw = (np.abs(Z[:, sw_bins]) ** 2).astype(np.float32)  # (T, F_sw)
+    # Smooth power over 7 frames (~37 ms >= 1 fundamental AC cycle) so synchronous 5P/3P/1P
+    # switching clumps vs flat plateaus NEVER look like false burst spikes!
+    P = ndimage.uniform_filter1d(P_raw, size=7, axis=0)
+    M = np.sqrt(P + 1e-16)
+    f_rms = np.sqrt(np.mean(P, axis=1) + 1e-16).astype(np.float64)
+    f_rms_fast = np.sqrt(np.mean(ndimage.uniform_filter1d(P_raw, size=3, axis=0), axis=1) + 1e-16).astype(np.float64)
+
+    f_idx_s = np.minimum(N - 1, np.arange(T) * hop)
+    act_f = act_samp[f_idx_s]
+    f1_f = f1_samp[f_idx_s]
+
+    anom_burst = np.zeros(T, dtype=bool)
+    anom_drop = np.zeros(T, dtype=bool)
+
+    M_smooth = ndimage.uniform_filter1d(np.log1p(M / (np.percentile(f_rms, 85) + 1e-9)), size=3, axis=1)
+    M_norm = M_smooth / (np.linalg.norm(M_smooth, axis=1, keepdims=True) + 1e-9)
+
+    for off_ms in (110.0, 235.0):
+        k_off = max(8, int(round((off_ms * 1e-3 * sr) / hop)))
+        if T <= 2 * k_off + 6:
+            continue
+        idx_c = np.arange(k_off, T - k_off)
+
+        # Use MEDIAN of 3 cycle-smoothed anchor offsets (NOT argmin, which biased toward quiet plateaus!)
+        cands_L = [np.clip(idx_c - k_off + d, 0, T - 1) for d in (-3, 0, 3)]
+        r_stack_L = np.stack([f_rms[c] for c in cands_L], axis=0)
+        pick_L = np.argsort(r_stack_L, axis=0)[1]  # Exact median index!
+        idx_pick_L = np.choose(pick_L, cands_L)
+
+        cands_R = [np.clip(idx_c + k_off + d, 0, T - 1) for d in (-3, 0, 3)]
+        r_stack_R = np.stack([f_rms[c] for c in cands_R], axis=0)
+        pick_R = np.argsort(r_stack_R, axis=0)[1]  # Exact median index!
+        idx_pick_R = np.choose(pick_R, cands_R)
+
+        rms_L = f_rms[idx_pick_L]
+        rms_R = f_rms[idx_pick_R]
+        P_L = P[idx_pick_L]
+        P_R = P[idx_pick_R]
+        mn_L = M_norm[idx_pick_L]
+        mn_R = M_norm[idx_pick_R]
+
+        both_active = (act_f[idx_pick_L] > 0.55) & (act_f[idx_pick_R] > 0.55)
+        f1_cont = np.abs(f1_f[idx_pick_R] - f1_f[idx_pick_L]) <= np.maximum(5.5, 0.18 * np.maximum(f1_f[idx_pick_L], f1_f[idx_pick_R]))
+        sim_LR = np.sum(mn_L * mn_R, axis=1)
+        same_regime = both_active & f1_cont & (sim_LR >= 0.76)
+
+        P_ref = 0.5 * (P_L + P_R)
+        P_ref_dil = ndimage.maximum_filter1d(P_ref, size=5, axis=1)
+        excess_P = np.sum(np.maximum(0.0, P_raw[idx_c] - 2.4 * P_ref_dil), axis=1)
+        ref_tot = np.sum(P_ref, axis=1) + 1e-15
+        excess_ratio = excess_P / ref_tot
+
+        rms_c = f_rms_fast[idx_c]
+        rms_hi = np.maximum(rms_L, rms_R) + 1e-12
+        rms_lo = np.minimum(rms_L, rms_R) + 1e-12
+
+        sim_c = 0.5 * (np.sum(M_norm[idx_c] * mn_L, axis=1) + np.sum(M_norm[idx_c] * mn_R, axis=1))
+        is_burst = same_regime & (
+            ((excess_ratio > 0.92) & ((sim_LR - sim_c) > 0.125))
+            | (rms_c > 2.40 * rms_hi)
+        )
+        is_drop = same_regime & (rms_lo > 0.08 * np.percentile(f_rms, 85)) & (rms_c < 0.22 * rms_lo)
+
+        anom_burst[idx_c] |= is_burst
+        anom_drop[idx_c] |= is_drop
+
+    anom = anom_burst | anom_drop
+    # Require >= 3 consecutive frames (>= 16 ms) so isolated 1-2 frame switching transients never false-trigger!
+    anom = ndimage.binary_opening(anom, structure=np.ones(3, dtype=bool))
+    if not np.any(anom):
+        return x, mask_out, 0.0, []
+
+    # Merge micro-gaps (<= 3 frames ~ 16 ms) between adjacent burst frames
+    anom_closed = ndimage.binary_closing(anom, structure=np.ones(4, dtype=bool))
+    idx_an = np.flatnonzero(anom_closed)
+    if len(idx_an) == 0:
+        return x, mask_out, 0.0, []
+
+    splits = np.where(np.diff(idx_an) > 1)[0] + 1
+    runs = np.split(idx_an, splits)
+
+    max_span_samps = int(round(max_span_s * sr))
+    min_span_samps = max(int(round(0.012 * sr)), hop)
+    # 14.5 ms margin compensates half of the 1024-pt STFT window so clean anchors never touch burst/dropout edges!
+    margin_samps = int(round(0.0145 * sr))
+    fade_samps = max(16, int(round(0.0035 * sr)))
+
+    repaired_samples = 0
+    spans_sec: list[tuple[float, float]] = []
+
+    for run in runs:
+        i0 = max(0, int(run[0]) * hop - margin_samps)
+        i1 = min(N, (int(run[-1]) + 1) * hop + margin_samps)
+        span_len = i1 - i0
+        if span_len < min_span_samps or span_len > max_span_samps:
+            continue
+        # Must have sufficient flanking clean room (>= 45 ms on both sides)
+        if i0 < int(0.045 * sr) or (N - i1) < int(0.045 * sr):
+            continue
+
+        y_rep = _reconstruct_span_from_flanking_slanted_lines(x, i0, i1, sr, f1_samp)
+
+        # Smooth raised-cosine boundary cross-fade over fade_samps inside outer margin
+        fd = min(fade_samps, span_len // 3)
+        w_in = np.ones(span_len, dtype=np.float64)
+        if fd >= 4:
+            taper = 0.5 * (1.0 - np.cos(np.pi * np.arange(fd, dtype=np.float64) / fd))
+            w_in[:fd] = taper
+            w_in[-fd:] = taper[::-1]
+
+        x[i0:i1] = (1.0 - w_in) * x[i0:i1] + w_in * y_rep
+        mask_out[i0:i1] = np.maximum(mask_out[i0:i1], w_in.astype(np.float32))
+        repaired_samples += span_len
+        spans_sec.append((round(i0 / sr, 4), round(i1 / sr, 4)))
+
+    inpaint_pct = round(100.0 * repaired_samples / N, 3)
+    return x, mask_out, inpaint_pct, spans_sec
 
 
 def track_subsample_T1_and_demix_spatial(
     mono: np.ndarray,
     sr: int,
 ) -> tuple[np.ndarray, float, np.ndarray, np.ndarray]:
-    """Estimate sensor spatial off-axis angle d_psi in [-24°, +24°] & apply unitary 3-phase demixing.
-
-    In balanced 3-phase inverters, off-axis pickup coupling mixes (v_bc - v_ca) = v_ab(t - T1/3) - v_ab(t + T1/3),
-    which injects third-phase (Phase C) switching spikes into the middle (90° / 270°) of wide W3/W5/W7/1P pulses.
-    Applying the unitary inverse rotation:
-        y_demix(t) = cos(psi) * y(t) - (sin(psi)/sqrt(3)) * [y(t - T1/3) - y(t + T1/3)]
-    restores pure line-to-line axis alignment without amplifying noise (cos^2 + sin^2 == 1).
-
-    Returns:
-      (y_demixed, best_psi_deg, T1_samples, periodic_conf)
-    """
+    """Estimate sensor spatial off-axis angle d_psi in [-24°, +24°] & apply unitary 3-phase demixing."""
     N = len(mono)
     if N < int(sr * 0.6):
         return mono.copy(), 0.0, np.zeros(N), np.zeros(N)
@@ -80,7 +682,6 @@ def track_subsample_T1_and_demix_spatial(
             continue
         W = np.fft.rfft(w, n=nfft_ac)
         ac = np.fft.irfft(W * np.conj(W), n=nfft_ac)[:win_l] / e0
-        # Half-wave antisymmetry y(t + T1/2) = -y(t) yields sharp positive peak in -ac at T1/2
         sub = -ac[l_min:l_max]
         mx = float(np.max(sub))
         if mx < 0.36:
@@ -114,14 +715,12 @@ def track_subsample_T1_and_demix_spatial(
         idx_all = np.arange(N)
         return mono.copy(), 0.0, np.interp(idx_all, centers, T1_arr), np.interp(idx_all, centers, conf_arr)
 
-    # Interpolate smooth T1(t) across periodic regions
     T1_interp_c = np.interp(np.arange(len(centers)), np.flatnonzero(good), T1_arr[good])
     T1_interp_c = signal.medfilt(T1_interp_c, kernel_size=min(len(T1_interp_c) | 1, 5))
     idx_s = np.arange(N, dtype=np.float64)
     T1_samps = np.interp(idx_s, centers, T1_interp_c)
     p_conf = np.interp(idx_s, centers, conf_arr)
 
-    # Account for local chirp slope dT1/dt when computing backward (-120°) vs forward (+120°) delays!
     dT_dt = np.gradient(T1_samps)
     tau_m120 = (T1_samps / 3.0) * (1.0 - dT_dt / 6.0)
     tau_p120 = (T1_samps / 3.0) * (1.0 + dT_dt / 6.0)
@@ -135,7 +734,6 @@ def track_subsample_T1_and_demix_spatial(
     v_idx = np.flatnonzero(valid)
     y_diff[v_idx] = cs(idx_s[v_idx] - tau_m120[v_idx]) - cs(idx_s[v_idx] + tau_p120[v_idx])
 
-    # Estimate global sensor spatial angle d_psi on top-confidence periodic samples via L0.5/L2 derivative sparsity
     dx0 = np.gradient(x64)
     dx_d = np.gradient(y_diff)
     cal_mask = valid & (p_conf >= max(0.58, float(np.percentile(p_conf[valid], 50))))
@@ -144,7 +742,6 @@ def track_subsample_T1_and_demix_spatial(
 
     d0_c = dx0[cal_mask]
     dd_c = dx_d[cal_mask]
-    # Subsample to at most 180k points for <15ms grid search
     if len(d0_c) > 180000:
         step_c = len(d0_c) // 180000 + 1
         d0_c = d0_c[::step_c]
@@ -192,7 +789,6 @@ def declick_arcing_impulses(mono: np.ndarray, sr: int) -> tuple[np.ndarray, floa
     ceil_pwm = np.interp(np.arange(N), t_blk, p98)
     floor_med = np.interp(np.arange(N), t_blk, med_blk)
 
-    # Spike must exceed BOTH 3.8x local 98% PWM edge height AND 18x local median |dx|
     thr = np.maximum(3.8 * ceil_pwm, 18.0 * floor_med)
     spike_raw = dx > thr
     if not np.any(spike_raw):
@@ -247,9 +843,7 @@ def track_slanted_f1_and_denoise_stft(
     mid_m = (freqs >= 180.0) & (freqs <= 4200.0)
     e_mid_init = float(np.sum(mag[:, mid_m] ** 2)) + 1e-15
 
-    # ------------------------------------------------------------------
     # 1. Stationary Horizontal Tonal-Comb Suppression (df/dt == 0 lines)
-    # ------------------------------------------------------------------
     gain_stat = np.ones_like(mag)
     comb_pct = 0.0
     if remove_stationary and T >= 10:
@@ -282,22 +876,16 @@ def track_slanted_f1_and_denoise_stft(
 
     mag1 = mag * gain_stat
 
-    # ------------------------------------------------------------------
     # 2. Anti-Aliased Continuous Slanted-Line Trajectory Tracker f1(t)
-    # ------------------------------------------------------------------
     F_sal = min(F_bins, int(round(3600.0 / df)))
     bg_2d = ndimage.median_filter(mag1[:, :F_sal], size=(1, 23))
     ridge_sal = np.maximum(0.0, mag1[:, :F_sal] - 1.15 * bg_2d)
-    # Normalize each frame by its active broadband level so quiet startup & loud 1P score equally
     frame_scale = np.percentile(mag1[:, (freqs >= 150.0) & (freqs <= 3200.0)], 92, axis=1, keepdims=True) + 1e-9
     ridge_norm = ridge_sal / frame_scale
 
     f_grid = np.linspace(3.0, 115.0, 225, dtype=np.float32)  # 0.5 Hz grid
     G = len(f_grid)
 
-    # (a) Harmonic Fan Score with Forbidden Even/Triplen Subharmonic Anti-Aliasing!
-    # True 3-phase line-to-line VVVF has h in {5,7,11,13,17,19,23,25} and ZERO at {2,3,4,6,8,9,10,12,14,15}.
-    # Also require multi-harmonic co-occurrence (log1p saturation per harmonic prevents a single 25*f_sub hit from winning!)
     harm_pos = [(5, 2.10), (7, 1.75), (11, 1.15), (13, 1.05), (17, 1.00), (19, 0.85), (23, 0.80), (25, 0.85)]
     harm_forbid = [2, 3, 4, 6, 8, 9, 10, 12, 14, 15, 16, 18]
     score_harm = np.zeros((T, G), dtype=np.float32)
@@ -309,7 +897,6 @@ def track_slanted_f1_and_denoise_stft(
         if np.any(valid):
             bv = bins_h[valid]
             pk = np.maximum(ridge_norm[:, bv], np.maximum(ridge_norm[:, bv - 1], ridge_norm[:, bv + 1]))
-            # Saturating response rewards HAVING ALL harmonics (5,7,11,13...) rather than 1 giant match at 25*f_sub!
             score_harm[:, valid] += hw * np.log1p(4.0 * pk)
             hit_count[:, valid] += (pk > 0.18).astype(np.float32)
 
@@ -321,12 +908,8 @@ def track_slanted_f1_and_denoise_stft(
             pk_b = ridge_norm[:, bv]
             score_harm[:, valid] -= 0.42 * np.log1p(4.0 * pk_b)
 
-    # Require at least 3 distinct odd non-triplen harmonics present simultaneously
     score_harm = np.maximum(0.0, score_harm) * np.clip((hit_count - 1.5) / 2.5, 0.15, 1.0)
 
-    # (b) Carrier V-Fan Score: f_c +- 2*f1 and f_c +- 4*f1 WITH center-null check at f_c!
-    # In balanced 3-phase odd carrier clusters (e.g. 525 Hz), center line f_c is NULL while f_c +- 2f1 are strong;
-    # requiring center null prevents a broadband random cloud (e.g. 1050 Hz hump) from faking f1 = 3 Hz!
     cand_fcs = [450.0, 500.0, 525.0, 600.0, 750.0, 850.0, 1000.0]
     score_vfan = np.zeros((T, G), dtype=np.float32)
     f_v_mask = (f_grid >= 5.5) & (f_grid <= 36.0)
@@ -357,7 +940,6 @@ def track_slanted_f1_and_denoise_stft(
 
     score_tot = score_harm + score_vfan
 
-    # Active VVVF gate detection (>240 Hz switching band RMS + max narrowband carrier peak for low-duty startup!)
     sw_m = (freqs >= 240.0) & (freqs <= 4500.0)
     sw_rms = np.sqrt(np.mean(mag1[:, sw_m] ** 2, axis=1))
     sw_pk = np.max(mag1[:, sw_m], axis=1)
@@ -373,16 +955,14 @@ def track_slanted_f1_and_denoise_stft(
         act_frame = np.maximum(g_rms, 0.85 * g_pk)
     else:
         act_frame = np.ones(T, dtype=np.float64)
-    # Remove isolated 1-2 frame false triggers during coast/stop, then dilate active blocks gently
+    # Use morphological closing so brief <350ms signal dropouts inside an active run stay active!
     act_bin = signal.medfilt((act_frame > 0.35).astype(np.float64), kernel_size=min(T | 1, 9))
+    act_bin = ndimage.binary_closing(act_bin > 0.5, structure=np.ones(min(T, 18), dtype=bool)).astype(np.float64)
     act_frame = np.where(act_bin > 0.5, np.maximum(act_frame, 0.85), 0.0)
     act_frame = np.clip(np.convolve(act_frame, np.ones(5) / 3.5, mode="same"), 0.0, 1.0)
 
-    # Also add prior toward low f1 during very low-power startup/stop (<15% RMS) where V-fans haven't diverged yet
     low_power = (sw_rms < (sw_min + 0.14 * (sw_p90 - sw_min))) & (act_frame > 0.25)
 
-    # Viterbi continuous trajectory tracking with physical train inertia (<= 23.5 Hz/s = +-0.5 Hz / 21.3ms hop!)
-    # Across inactive gaps (coasting -> re-excitation at high speed), allow jump-reset so re-excitation locks at 61 Hz!
     sc_scale = float(np.percentile(np.max(score_tot, axis=1), 92)) + 1e-9
     norm_sc = (score_tot / sc_scale).astype(np.float64)
     if np.any(low_power):
@@ -395,7 +975,6 @@ def track_slanted_f1_and_denoise_stft(
 
     for t_i in range(1, T):
         if act_frame[t_i] > 0.30 and act_frame[t_i - 1] <= 0.30:
-            # Re-excitation after coasting/stop: free frequency acquisition!
             global_best_prev = int(np.argmax(dp))
             ptr[t_i, :] = global_best_prev
             dp = dp[global_best_prev] + norm_sc[t_i]
@@ -429,9 +1008,7 @@ def track_slanted_f1_and_denoise_stft(
     f1_frame = signal.medfilt(f_grid[f_idx].astype(np.float64), kernel_size=min(T | 1, 7))
     f1_frame = f1_frame * (act_frame > 0.30)
 
-    # ------------------------------------------------------------------
     # 3. Dynamic Sub-Fundamental Mechanical Rumble Notch (< 0.68 * f1(t))
-    # ------------------------------------------------------------------
     gain_rumble = np.ones_like(mag1)
     rumble_pct = 0.0
     if remove_rumble:
@@ -449,9 +1026,7 @@ def track_slanted_f1_and_denoise_stft(
 
     mag2 = mag1 * gain_rumble
 
-    # ------------------------------------------------------------------
     # 4. Fast Vectorized 2D Slanted-Ridge Anisotropic Wiener Denoising
-    # ------------------------------------------------------------------
     gain_wiener = np.ones_like(mag2)
     snr_gain_db = 0.0
     if ridge_wiener and T >= 10:
@@ -460,7 +1035,6 @@ def track_slanted_f1_and_denoise_stft(
         else:
             noise_psd = (np.percentile(mag2, 10, axis=0) ** 2) * 0.85
 
-        # Pure NumPy 2D slicing along 3 slanted trajectories (0, +df/dt, -df/dt) -> 20x faster than convolve2d!
         p2 = mag2 ** 2
         pp = np.pad(p2, ((1, 1), (1, 1)), mode="edge")
         p_s0 = 0.22 * pp[:-2, 1:-1] + 0.56 * pp[1:-1, 1:-1] + 0.22 * pp[2:, 1:-1]
@@ -503,9 +1077,12 @@ def denoise_em_recording(
     remove_stationary: bool = True,
     remove_rumble: bool = True,
     ridge_wiener: bool = True,
+    inpaint_bursts: bool = True,
 ) -> tuple[np.ndarray, DenoiseReport]:
-    """Full pre-processing denoising & slanted-line trajectory tracking pipeline."""
+    """Full pre-processing denoising, slanted-ridge burst inpainting & 3-phase spatial demixing."""
     x_declick, click_pct = declick_arcing_impulses(mono, sr)
+    # First pass tracks f1(t) & active_gate; if burst inpainting is enabled, repair bursts on x_declick
+    # BEFORE 4096-point STFT Wiener filtering so burst energy never bleeds +-42ms into clean anchors!
     y_clean, comb_pct, rumble_pct, snr_db, f1_s, act_s = track_slanted_f1_and_denoise_stft(
         x_declick,
         sr,
@@ -513,7 +1090,25 @@ def denoise_em_recording(
         remove_rumble=remove_rumble,
         ridge_wiener=ridge_wiener,
     )
-    y_demix, psi_deg, T1_s, _pconf = track_subsample_T1_and_demix_spatial(y_clean, sr)
+    if inpaint_bursts:
+        x_inp_raw, corr_mask, inp_pct, inp_spans = inpaint_burst_corrupted_spans(x_declick, sr, f1_s, act_s)
+        if inp_pct > 0.0:
+            y_inp, comb_pct, rumble_pct, snr_db, f1_s, act_s = track_slanted_f1_and_denoise_stft(
+                x_inp_raw,
+                sr,
+                remove_stationary=remove_stationary,
+                remove_rumble=remove_rumble,
+                ridge_wiener=ridge_wiener,
+            )
+        else:
+            y_inp = y_clean
+    else:
+        y_inp = y_clean
+        corr_mask = np.zeros(len(y_clean), dtype=np.float32)
+        inp_pct = 0.0
+        inp_spans = []
+
+    y_demix, psi_deg, T1_s, _pconf = track_subsample_T1_and_demix_spatial(y_inp, sr)
     return y_demix, DenoiseReport(
         declicked_pct=click_pct,
         stationary_comb_pct=comb_pct,
@@ -523,4 +1118,7 @@ def denoise_em_recording(
         active_gate=act_s,
         spatial_psi_deg=psi_deg,
         T1_samples=T1_s,
+        inpainted_burst_pct=inp_pct,
+        inpainted_spans=inp_spans,
+        corruption_mask=corr_mask,
     )

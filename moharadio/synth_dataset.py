@@ -274,15 +274,19 @@ def synthesize_recipe_segment(
     lut_bank: ProjectAngleLutBank,
     dur_s: float = 0.80,
     sr: int = 48000,
+    force_continuous_mode: bool = False,
 ) -> dict[str, np.ndarray | float | str]:
     """Generate one randomized multi-mode VVVF recipe segment with exact ground truth."""
     N = int(round(dur_s * sr))
     t = np.arange(N, dtype=np.float64) / sr
 
-    scenario = rng.choice(
-        ["active_full", "startup_turn_on", "stop_turn_off", "coasting_reexcite", "pure_silence"],
-        p=[0.64, 0.10, 0.10, 0.10, 0.06],
-    )
+    if force_continuous_mode:
+        scenario = "active_full"
+    else:
+        scenario = rng.choice(
+            ["active_full", "startup_turn_on", "stop_turn_off", "coasting_reexcite", "pure_silence"],
+            p=[0.64, 0.10, 0.10, 0.10, 0.06],
+        )
     if scenario == "pure_silence":
         z = np.zeros(N, dtype=np.float64)
         return {
@@ -290,9 +294,11 @@ def synthesize_recipe_segment(
             "q_ab": np.zeros(N, dtype=np.int8),
             "v_ab_aa": z,
             "v_f1_ab": z.astype(np.float32),
+            "v_f1_cos": z.astype(np.float32),
             "f1_traj": z,
             "m_traj": z,
             "theta_u": z,
+            "gate_en": np.zeros(N, dtype=bool),
             "regime": "silence",
         }
 
@@ -449,7 +455,7 @@ def synthesize_recipe_segment(
 
     m1 = str(rng.choice(pool))
     gates = render_single_mode(m1)
-    if rng.random() < 0.28 and len(pool) > 1:
+    if (not force_continuous_mode) and rng.random() < 0.28 and len(pool) > 1:
         m2 = str(rng.choice(pool))
         if m2 != m1:
             g2 = render_single_mode(m2)
@@ -490,12 +496,110 @@ def synthesize_recipe_segment(
         "q_ab": q_ab,
         "v_ab_aa": v_ab_aa,
         "v_f1_ab": (np.sin(theta_u + math.pi / 6.0) * gate_en.astype(np.float64)).astype(np.float32),
+        "v_f1_cos": (np.cos(theta_u + math.pi / 6.0) * gate_en.astype(np.float64)).astype(np.float32),
         "f1_traj": f1_traj * gate_en.astype(np.float64),
         "m_traj": m_traj * gate_en.astype(np.float64),
         "theta_u": theta_u,
         "gate_en": gate_en,
         "regime": m1,
     }
+
+
+def inject_episodic_burst_corruption(
+    rng: np.random.Generator,
+    y_rec: np.ndarray,
+    act_mask: np.ndarray,
+    sr: int = 48000,
+    n_spans: int | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Inject 1-2 severe episodic burst corruptions / signal dropouts inside an active run.
+
+    Leaves clean before/after margins (>=15% on both ends) so the model can predict the
+    hidden middle waveform from the continuous flanking spectral slanted lines.
+    """
+    N = len(y_rec)
+    y_out = y_rec.astype(np.float64, copy=True)
+    mask = np.zeros(N, dtype=np.float32)
+    if N < int(0.32 * sr) or int(np.sum(act_mask)) < int(0.65 * N):
+        return y_rec.astype(np.float32), mask
+
+    sig_rms = float(np.sqrt(np.mean(y_out[act_mask] ** 2))) + 1e-6
+    guard = int(round(0.16 * N))
+    if N - 2 * guard < int(0.06 * sr):
+        return y_rec.astype(np.float32), mask
+
+    k_spans = int(rng.choice([1, 1, 2])) if n_spans is None else n_spans
+    freqs_all = np.fft.rfftfreq(N, 1.0 / sr)
+
+    for _ in range(k_spans):
+        dur_span = rng.uniform(0.018, min(0.175, 0.34 * N / sr))
+        L_sp = max(int(round(0.015 * sr)), int(round(dur_span * sr)))
+        if L_sp >= N - 2 * guard - 8:
+            continue
+        i0 = int(rng.integers(guard, N - guard - L_sp))
+        i1 = i0 + L_sp
+        if np.mean(act_mask[max(0, i0 - int(0.05 * sr)):min(N, i1 + int(0.05 * sr))]) < 0.85:
+            continue
+
+        fade = min(L_sp // 4, max(12, int(round(0.003 * sr))))
+        env = np.ones(L_sp, dtype=np.float64)
+        if fade >= 4:
+            tp = 0.5 * (1.0 - np.cos(np.pi * np.arange(fade, dtype=np.float64) / fade))
+            env[:fade] = tp
+            env[-fade:] = tp[::-1]
+
+        kind = str(rng.choice(["broadband_bang", "arc_roar", "signal_dropout", "tonal_pa_burst"]))
+        if kind == "broadband_bang":
+            # Wheel-rail joint bang / cough / door slam (-11 dB .. +1 dB local SIR)
+            raw_n = rng.standard_normal(N)
+            f_lo = rng.uniform(75.0, 420.0)
+            f_hi = rng.uniform(1600.0, 5800.0)
+            bp = ((freqs_all / np.sqrt(freqs_all ** 2 + f_lo ** 2)) ** 2) * np.exp(-0.5 * (freqs_all / f_hi) ** 4)
+            burst = np.fft.irfft(np.fft.rfft(raw_n) * bp, n=N)[i0:i1]
+            burst /= (float(np.sqrt(np.mean(burst ** 2))) + 1e-9)
+            sir_db = rng.uniform(-11.0, 1.5)
+            amp = sig_rms * (10.0 ** (-sir_db / 20.0))
+            # Add asymmetric impact decay envelope
+            t_u = np.linspace(0.0, 1.0, L_sp)
+            imp_shape = (0.35 + 0.65 * np.exp(-2.2 * t_u))
+            y_out[i0:i1] = (1.0 - 0.35 * env) * y_out[i0:i1] + env * imp_shape * amp * burst
+
+        elif kind == "arc_roar":
+            # Sustained multi-ms pantograph / collector-shoe arc crackle roar
+            imp_train = rng.standard_normal(L_sp) * (rng.random(L_sp) < rng.uniform(0.12, 0.38)).astype(np.float64)
+            nfft_s = 1 << int(np.ceil(np.log2(max(64, L_sp))))
+            f_s = np.fft.rfftfreq(nfft_s, 1.0 / sr)
+            f_r1 = rng.uniform(600.0, 3600.0)
+            H_arc = 1.0 / (1.0 + 1j * 3.5 * (np.maximum(f_s, 1.0) / f_r1 - f_r1 / np.maximum(f_s, 1.0)))
+            H_arc[0] = 0.0
+            roar = np.fft.irfft(np.fft.rfft(imp_train, n=nfft_s) * H_arc, n=nfft_s)[:L_sp]
+            roar /= (float(np.sqrt(np.mean(roar ** 2))) + 1e-9)
+            amp = sig_rms * rng.uniform(1.6, 4.2)
+            y_out[i0:i1] += env * amp * roar
+
+        elif kind == "signal_dropout":
+            # Temporary pickup occlusion / shielding shadow / AGC ducking (88%..99.5% signal loss)
+            rem_gain = rng.uniform(0.005, 0.12)
+            hiss = rng.standard_normal(L_sp) * sig_rms * rng.uniform(0.03, 0.12)
+            y_out[i0:i1] = ((1.0 - env) + env * rem_gain) * y_out[i0:i1] + env * hiss
+
+        else:
+            # Non-harmonic PA chime / horn / cabin voice formant chord
+            t_sp = np.arange(L_sp, dtype=np.float64) / sr
+            chord = np.zeros(L_sp, dtype=np.float64)
+            f0_pa = rng.uniform(240.0, 920.0)
+            vib = 1.0 + 0.025 * np.sin(2.0 * math.pi * rng.uniform(4.0, 9.0) * t_sp)
+            for mult, wt in ((1.0, 1.0), (1.498, 0.75), (2.03, 0.55), (3.12, 0.35)):
+                if f0_pa * mult < 0.44 * sr:
+                    ph = 2.0 * math.pi * np.cumsum(f0_pa * mult * vib) / sr + rng.uniform(0, 6.28)
+                    chord += wt * np.sin(ph)
+            chord /= (float(np.sqrt(np.mean(chord ** 2))) + 1e-9)
+            amp = sig_rms * rng.uniform(1.4, 3.4)
+            y_out[i0:i1] = (1.0 - 0.30 * env) * y_out[i0:i1] + env * amp * chord
+
+        mask[i0:i1] = np.maximum(mask[i0:i1], env.astype(np.float32))
+
+    return y_out.astype(np.float32), mask
 
 
 # ---------------------------------------------------------------------------
